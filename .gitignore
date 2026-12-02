@@ -11,3 +11,11 @@ releases/
 updater_state.json
 REVISION
 __pycache__/
+
+# версии Recovery Lab, присланный код станции и состояние — только на станции
+rlab/
+incoming/
+current.json
+deploy.jsonl
+station_update_state.json
+.pytest_cache/

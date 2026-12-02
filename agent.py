@@ -48,6 +48,15 @@ POST /folders/trash {path, order_ref, from} — перенос в `<том>:\\_�
 без корзины, GET /folders/trash — что лежит в корзине. Это единственные ручки агента, которые удаляют данные;
 запреты (только папка из индекса, не корень тома, не системный том, не ссылка, не папка в работе, не занятый
 файл) — в datapool.Trash.check, и обойти их снаружи нельзя.
+
+1.7 (задача 4688, решение Виктора 02.12.2026 ~01:15–01:25 «обновляет только сервер, сама себя не трогает,
+держит прошлую версию Recovery Lab для отката») — версии Recovery Lab на станции, rlab.py:
+POST /rlab/release?ref=&sha256=&activate=1 — архив версии от сервера (репозиторий закрытый, станция сама
+его не скачает); POST /rlab/activate {ref} — сделать текущей; POST /rlab/rollback — вернуться на прошлую;
+GET /rlab — что стоит, что лежит рядом, журнал выкаток; в /health появилось `rlab`. Построитель листинга
+берётся из текущей версии, а `listing_tool` из agent.ini остаётся запасным путём. Код САМОЙ станции агент
+только складывает (POST /station/release) — применяет его station_update.py: то, что обновляет, само себя
+не обновляет.
 """
 
 import argparse
@@ -89,7 +98,7 @@ LOG_TAIL_BYTES = 256 * 1024
 MAX_LOG_LINES = 500
 _APPEND_LOCK = threading.Lock()
 
-VERSION = "1.6"
+VERSION = "1.7"  # 1.61 (листинги по кнопке, монитор PC-3000) + версии Recovery Lab от сервера (задача 4688)
 
 # ── Запуск команд с нашего сервера (1.6, #4279) ──
 # Виктор 26.11 ~16:28 на вопрос, что разрешить агенту станции LAB-2: «Любая команда». На Windows 8.1 Claude не
@@ -150,10 +159,101 @@ POOL = None        # datapool.Index — индекс дисков (None — вы
 COPIER = None      # datapool.Copier — выгрузка на шару
 SIZER = None       # datapool.Sizer — размеры папок индекса (1.5)
 TRASH = None       # datapool.Trash — корзина станции (1.5)
+LISTINGS = None    # listings.Listings — листинги по файл-образам (1.61; None — нет построителя)
+RLAB = None        # rlab.Releases — версии Recovery Lab на станции (1.7; None — нет rlab_root)
+INCOMING = None    # rlab.Incoming — присланный сервером код станции (применяет station_update.py)
 
 # Задание станции «в работе»: исполнитель держит папку и пишет в неё — такую папку не переносим и не удаляем.
 ACTIVE_JOB_STATES = {"queued", "running", "waiting_answer", "waiting_selection", "cancel_requested"}
 PATH_RE = re.compile(r"^[A-Za-z]:[\\/]")
+
+try:                # монитор PC-3000 по заголовкам окон + опись плат ACE — только чтение
+    import pc3000mon
+except Exception:   # noqa: BLE001 — без монитора агент работает как раньше
+    pc3000mon = None
+
+
+def pc3000_annotate(snap: dict) -> dict:
+    """/disks: папкам задач, открытых сейчас в PC-3000, добавить pc3000 = {port, utility, responding}."""
+    if pc3000mon is None:
+        return snap
+    try:
+        open_ = {os.path.normcase(os.path.normpath(k["task"])): k for k in pc3000mon.kernels() if k.get("task")}
+    except Exception:  # noqa: BLE001
+        return snap
+    if not open_:
+        return snap
+    snap = dict(snap)
+    folders = []
+    for f in snap.get("folders", []):
+        k = open_.get(os.path.normcase(os.path.normpath(f.get("path", ""))))
+        if k:
+            f = dict(f, pc3000={"port": k.get("port"), "utility": k.get("utility"),
+                                "responding": k.get("responding")})
+        folders.append(f)
+    snap["folders"] = folders
+    return snap
+
+
+def station_busy() -> list[str]:
+    """Чем станция занята прямо сейчас. Пока она читает носитель или образ клиента, версию Recovery Lab
+    под ней не переключаем и не откатываем (ТЗ 4688, границы: «не перезапускать, пока идёт листинг или
+    задание по носителю клиента»)."""
+    out = []
+    if LISTINGS is not None:
+        try:
+            out += [f"идёт листинг {it.get('id')}" for it in LISTINGS.list() if it.get("running")]
+        except OSError as e:
+            log.warning("не прочитать идущие листинги (%s)", e)
+    root = jobs_root()
+    if root is not None and root.is_dir():
+        for d in sorted(root.iterdir()):
+            if not d.is_dir() or not JOB_ID_RE.match(d.name) or not (d / "job.json").is_file():
+                continue
+            if job_status(d, 0)["state"] in ("running", "cancel_requested"):
+                out.append(f"задание {d.name} в работе")
+    return out
+
+
+def setup_rlab() -> None:
+    """Версии Recovery Lab на станции (1.7, задача 4688): их везёт сервер (`POST /rlab/release`),
+    станция хранит, проверяет, переключает и держит прошлую для отката. Код самой станции агент только
+    складывает в `incoming` — применяет его отдельный процесс (station_update.py)."""
+    global RLAB, INCOMING
+    try:
+        import rlab
+    except ImportError as e:    # обновлятор мог ещё не привезти rlab.py — агент работает как раньше
+        log.warning("rlab.py не установлен (%s) — версиями Recovery Lab агент не управляет", e)
+        return
+    root = str(CONFIG.get("rlab_root", "")).strip() or str(state_dir() / "rlab")
+    RLAB = rlab.Releases(root, keep=int(CONFIG.get("rlab_keep", 3)), busy_fn=station_busy)
+    INCOMING = rlab.Incoming(RLAB.incoming_dir)
+    log.info("версии Recovery Lab: %s | текущая: %s", RLAB.root, RLAB.current_ref() or "нет")
+
+
+def setup_listings() -> None:
+    """Листинг по файл-образу: агент только запускает построитель и отдаёт результат. Построитель —
+    из текущей версии Recovery Lab (её привёз сервер), а если текущей нет — старый `listing_tool`
+    из agent.ini (ТЗ 4688 п.2: «нет текущей — как сейчас»)."""
+    global LISTINGS
+    tool = str(CONFIG.get("listing_tool", "")).strip()
+    if not tool and RLAB is None:
+        return
+    try:
+        import listings
+    except ImportError as e:
+        log.warning("listings.py не установлен (%s) — без листингов", e)
+        return
+    root = Path(CONFIG.get("listing_dir", r"C:\lab\listings"))
+    try:
+        LISTINGS = listings.Listings(root, tool, pool=POOL, releases=RLAB)
+    except TypeError:
+        # Обновлятор везёт файлы по одному белому списку, но прежний список (lab-agent 1.6) не знал
+        # про listings.py: мог приехать агент 1.7 с прежним listings.py, который про версии Recovery
+        # Lab не знает. Без этой ветки станция осталась бы вообще без листингов (как в 4662).
+        LISTINGS = listings.Listings(root, tool, pool=POOL)
+        log.warning("listings.py прежней версии — листинги строятся по listing_tool, "
+                    "версия Recovery Lab подключится после следующего прохода обновлятора")
 
 
 def state_dir() -> Path:
@@ -625,7 +725,49 @@ class Handler(BaseHTTPRequestHandler):
                             "jobs": bool(jr) and jr.exists(), "commit": git_commit(),
                             "disks_index": POOL is not None, "folder_sizes": SIZER is not None,
                             "folder_trash": TRASH is not None,
-                            "delivery": bool(COPIER and COPIER.root), "exec": exec_enabled()})
+                            "delivery": bool(COPIER and COPIER.root), "exec": exec_enabled(),
+                            "listings": LISTINGS is not None, "pc3000": pc3000mon is not None,
+                            # какая версия Recovery Lab стоит на станции (задача 4688)
+                            "rlab": None if RLAB is None else
+                                    {"ref": RLAB.current_ref() or None, "prev": RLAB.prev_ref() or None,
+                                     "at": RLAB.pointer_read().get("at"),
+                                     "listing_tool": bool(RLAB.listing_tool())}})
+
+            elif route == "/pc3000":
+                if pc3000mon is None:
+                    self._json({"error": "pc3000 monitor unavailable"}, 404)
+                    return
+                self._json(pc3000mon.snapshot())
+
+            elif route == "/hardware":
+                if pc3000mon is None:
+                    self._json({"error": "pc3000 monitor unavailable"}, 404)
+                    return
+                self._json(pc3000mon.hardware(force=(q.get("refresh") or [""])[0] in ("1", "true")))
+
+            elif route == "/listings":
+                if LISTINGS is None:
+                    self._json({"error": "listings disabled (no listing_tool)"}, 404)
+                    return
+                self._json({"items": LISTINGS.list()})
+
+            elif route.startswith("/listings/"):
+                parts = route.split("/")            # ['', 'listings', id] или [..., id, 'file']
+                if LISTINGS is None or len(parts) not in (3, 4):
+                    self._json({"error": "not found"}, 404)
+                    return
+                if len(parts) == 4 and parts[3] == "file":
+                    target = LISTINGS.file(parts[2], (q.get("name") or [""])[0])
+                    if not target:
+                        self._json({"error": "no such file"}, 404)
+                        return
+                    self._send_file(target)
+                    return
+                st = LISTINGS.status(parts[2])
+                if not st:
+                    self._json({"error": "no such listing"}, 404)
+                    return
+                self._json(st)
 
             elif route == "/disks":
                 if POOL is None:
@@ -633,7 +775,7 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 if (q.get("refresh") or [""])[0] in ("1", "true"):
                     POOL.request()
-                out = POOL.snapshot()
+                out = pc3000_annotate(POOL.snapshot())
                 # размеры считает отдельный поток: видно, какую папку он считает сейчас и сколько уже знает
                 out["sizes"] = ({"enabled": False} if SIZER is None else
                                 {"enabled": True, "busy": SIZER.busy, "known": len(SIZER.all()),
@@ -659,6 +801,14 @@ class Handler(BaseHTTPRequestHandler):
                     self._json({"error": "no such copy"}, 404)
                     return
                 self._json(item)
+
+            elif route == "/rlab":
+                if RLAB is None:
+                    self._json({"error": "rlab disabled (нет rlab.py)"}, 404)
+                    return
+                self._json(dict(RLAB.status(),
+                                station={"revision": git_commit(), "version": VERSION,
+                                         "incoming": INCOMING.items() if INCOMING else []}))
 
             elif route == "/station":
                 try:
@@ -743,8 +893,29 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 log.info("выгрузка: %s → %s (запрос бэка)", item["src"], item["dst"])
                 self._json({"ok": True, "copy": item})
+            elif route == "/listings":
+                body = self._read_json()
+                if body is None:
+                    return
+                if LISTINGS is None:
+                    self._json({"error": "listings disabled (no listing_tool)"}, 404)
+                    return
+                item, err = LISTINGS.start(str(body.get("path") or ""), str(body.get("order") or ""),
+                                           body.get("volumes"), body.get("pbr_base"))
+                if err:
+                    self._json({"error": err}, 409)
+                    return
+                self._json({"ok": True, "listing": item})
+            elif route.startswith("/listings/") and route.endswith("/cancel"):
+                bid = route.split("/")[2]
+                if LISTINGS is None or not LISTINGS.cancel(bid):
+                    self._json({"error": "not running"}, 404)
+                    return
+                self._json({"ok": True})
             elif route in ("/folders/trash", "/folders/delete", "/folders/restore", "/folders/purge"):
                 self._post_folder_action(route)
+            elif route in ("/rlab/release", "/rlab/activate", "/rlab/rollback", "/station/release"):
+                self._post_rlab(route)
             elif route == "/exec":
                 self._post_exec()
             elif route.startswith("/jobs/"):
@@ -782,6 +953,68 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"error": "timeout — число секунд"}, 400)
             return
         self._json({"ok": True, **run_command(cmd, shell=shell, cwd=cwd, timeout=timeout)})
+
+    # ── версии Recovery Lab на станции (1.7, задача 4688) ──
+
+    def _post_rlab(self, route: str):
+        """Выкатку делает наш сервер: репозиторий Recovery Lab закрытый, ключей GitHub на станции нет.
+
+            POST /rlab/release?ref=<sha>&sha256=<hex>&activate=1   тело — zip (`git archive`) версии
+            POST /rlab/activate   {"ref": …}    сделать версию текущей (прошлая остаётся рядом)
+            POST /rlab/rollback   {}            вернуться на прошлую версию
+            POST /station/release?ref=&sha256=  тело — zip кода станции: агент только кладёт архив,
+                                                применяет его station_update.py (сам себя не обновляет)
+
+        `force=1` снимает две защиты — «версия не прошла проверку» и «станция занята»; без него
+        переключения под идущим листингом не будет."""
+        if RLAB is None:
+            self._json({"error": "rlab disabled (нет rlab.py)"}, 404)
+            return
+        import rlab
+        q = parse_qs(urlparse(self.path).query)
+        arg = lambda name: (q.get(name) or [""])[0].strip()            # noqa: E731
+        force = arg("force") in ("1", "true", "yes")
+        who = f"сервер {self.client_address[0]}"
+
+        if route in ("/rlab/release", "/station/release"):
+            data = self._read_body(rlab.MAX_ARCHIVE)
+            if data is None:
+                return
+            if route == "/station/release":
+                item, err = INCOMING.put(arg("ref"), data, arg("sha256"), by=who)
+                if err:
+                    self._json({"error": err}, 400)
+                    return
+                self._json({"ok": True, "station_release": item,
+                            "note": "архив принят; применит station_update.py следующим проходом"})
+                return
+            item, err = RLAB.receive(arg("ref"), data, arg("sha256"), by=who, force=force)
+            if err:
+                self._json({"error": err}, 400)
+                return
+            if arg("activate") in ("1", "true", "yes"):
+                st, err = RLAB.activate(item["ref"], by=who, force=force)
+                if err:
+                    self._json({"ok": True, "release": item, "activated": False, "error": err}, 409)
+                    return
+                self._json({"ok": True, "release": item, "activated": True, "rlab": st})
+                return
+            self._json({"ok": True, "release": item, "activated": False})
+            return
+
+        body = {}
+        if self.headers.get("Content-Length", "").strip() not in ("", "0"):
+            body = self._read_json()
+            if body is None:
+                return
+        if route == "/rlab/activate":
+            st, err = RLAB.activate(str(body.get("ref") or arg("ref")), by=who, force=force)
+        else:
+            st, err = RLAB.rollback(by=who, force=force)
+        if err:
+            self._json({"error": err}, 409)
+            return
+        self._json({"ok": True, "rlab": st})
 
     # ── корзина и удаление (1.5, ТЗ §3.2–3.4) ──
 
@@ -1088,6 +1321,14 @@ def main():
         setup_datapool()
     except Exception:                    # индекс и выгрузка — не повод не отдавать остальное
         log.exception("индекс дисков / выгрузка не запущены")
+    try:
+        setup_rlab()                     # до листингов: построитель берётся из текущей версии Recovery Lab
+    except Exception:
+        log.exception("версии Recovery Lab не подняты")
+    try:
+        setup_listings()
+    except Exception:
+        log.exception("листинги не запущены")
 
     server = ThreadingHTTPServer(("0.0.0.0", port), Handler)
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)

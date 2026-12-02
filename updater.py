@@ -43,7 +43,8 @@ HERE = Path(__file__).resolve().parent
 #: Что обновлятор вообще может положить в папку агента. Всё остальное в архиве игнорируется, и больше ничего
 #: в папке он не трогает (на LAB-VLAD в ней же живут runner.py, lab_jobs.py, de_watch.py, свой README):
 #: свои файлы + REVISION, updater_state.json, updater.log, releases/prev.
-FILES = ("agent.py", "screen.py", "screen_helper.py", "updater.py", "datapool.py")
+FILES = ("agent.py", "screen.py", "screen_helper.py", "updater.py", "datapool.py", "listings.py",
+         "pc3000mon.py", "rlab.py", "station_update.py")
 log = logging.getLogger("lab_agent.updater")
 
 
