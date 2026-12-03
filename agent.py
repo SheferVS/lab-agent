@@ -109,7 +109,7 @@ LOG_TAIL_BYTES = 256 * 1024
 MAX_LOG_LINES = 500
 _APPEND_LOCK = threading.Lock()
 
-VERSION = "1.9"  # 1.7.1 (версии Recovery Lab от сервера) + руки станции и разрешения сервера (задачи 4820, 4570)
+VERSION = "1.10"  # 1.9 (руки станции, разрешения сервера) + exec и секрет рук доставкой, блок who (4872)
 
 # ── Запуск команд с нашего сервера (1.6, #4279; разрешение — 1.8/#4570, вернулось в 1.9) ──
 # Виктор 26.11 ~16:28 на вопрос, что разрешить агенту станции LAB-2: «Любая команда». На Windows 8.1 Claude не
@@ -141,6 +141,81 @@ _EXEC_USED_LOCK = threading.Lock()
 
 def exec_enabled() -> bool:
     return str(CONFIG.get("exec", "")).strip().lower() in ("on", "true", "1", "yes")
+
+
+def station_who() -> dict:
+    """Кем работает агент. По этому видно, хватает ли ему прав ставить задачи планировщика —
+    без этого приходилось звать человека на станцию (задача 4872). Только чтение."""
+    out = {"user": os.environ.get("USERNAME") or None,
+           "domain": os.environ.get("USERDOMAIN") or None,
+           "session": None, "elevated": None, "pid": os.getpid()}
+    try:
+        import ctypes
+        sid = ctypes.c_ulong()
+        if ctypes.windll.kernel32.ProcessIdToSessionId(os.getpid(), ctypes.byref(sid)):
+            out["session"] = int(sid.value)          # 0 — служебная: окон пользователя оттуда не видно
+        out["elevated"] = bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except Exception as e:                           # не та ОС, нет прав на запрос — не повод падать
+        out["error"] = str(e)[:200]
+    return out
+
+
+def ensure_ready(path: str) -> dict:
+    """Довести agent.ini до рабочего состояния без человека на станции (задача 4872).
+
+    Решение Виктора 03.12.2026 ~16:15: «может, так же кнопкой, как на Lab 2, нажму, пускай всё
+    работает» — ручной шаг на станции заменён доставкой. Дописываются ровно две строки, и только
+    если их нет:
+
+      exec = on       иначе ворота сервера до станции не доходят вовсе: `/exec` отвечает 404, и
+                      кнопка «Разрешить один раз» сгорает впустую (так было на LAB-VLAD 03.12);
+      hands_secret    секрет канала «агент → помощник»; без него ручки `/hands` тоже 404.
+
+    Защита от этого не слабеет: каждая команда всё равно идёт только с разрешением сервера, и
+    подпись разрешения проверяет `check_approval` — кнопку держит Виктор, а не станция.
+
+    Уже заданное значение не перезаписываем: решение владельца сильнее нашего умолчания.
+    Файл правим текстом, а не configparser-ом: иначе из agent.ini пропали бы все пояснения.
+    """
+    out: dict = {}
+    p = Path(path)
+    try:
+        text = p.read_text(encoding="utf-8")
+    except OSError as e:
+        log.warning("agent.ini не прочитан (%s) — exec и hands_secret не проверяю", e)
+        return out
+    add = {}
+    if not re.search(r"(?mi)^\s*exec\s*=", text):
+        add["exec"] = "on"
+    if not re.search(r"(?mi)^\s*hands_secret\s*=", text):
+        add["hands_secret"] = secrets.token_urlsafe(32)
+    if not add:
+        return out
+    lines = text.splitlines(keepends=True)
+    where = next((i + 1 for i, line in enumerate(lines) if line.strip().lower() == "[agent]"), None)
+    if where is None:
+        log.warning("в agent.ini нет секции [agent] — ничего не меняю")
+        return out
+    block = ["%s = %s\n" % (k, v) for k, v in add.items()]
+    bak = p.with_name(p.name + ".before-4872.bak")
+    try:
+        if not bak.exists():
+            bak.write_text(text, encoding="utf-8")
+        p.write_text("".join(lines[:where] + block + lines[where:]), encoding="utf-8")
+    except OSError as e:
+        log.warning("agent.ini не записан (%s) — работаю как раньше", e)
+        return out
+    check = configparser.ConfigParser()
+    if not check.read(str(p), encoding="utf-8") or "agent" not in check:
+        p.write_text(text, encoding="utf-8")         # битый конфиг хуже ненастроенного
+        log.warning("agent.ini после правки не читается — вернул прежний файл")
+        return out
+    for key, value in add.items():
+        CONFIG[key] = value                          # действует сразу, второй перезапуск не нужен
+    out = {k: (v if k == "exec" else "задан") for k, v in add.items()}   # секрет в журнал не пишем
+    log.info("agent.ini доведён до рабочего состояния (4872): %s; копия прежнего — %s",
+             ", ".join("%s=%s" % kv for kv in out.items()), bak.name)
+    return out
 
 
 def exec_key() -> bytes:
@@ -1016,6 +1091,9 @@ class Handler(BaseHTTPRequestHandler):
                             "exec_approval": True,
                             # есть ли «руки» на станции: помощник PC-3000 в сессии пользователя (задача 4820)
                             "hands": hands_health(),
+                            # кем работает агент и что он сам донастроил в agent.ini (задача 4872):
+                            # по этому видно, хватает ли ему прав вместо человека на станции
+                            "who": station_who(), "ready": CONFIG.get("_ready") or {},
                             "listings": LISTINGS is not None, "pc3000": pc3000mon is not None,
                             # какая версия Recovery Lab стоит на станции (задача 4688)
                             "rlab": None if RLAB is None else
@@ -1688,6 +1766,7 @@ def main():
     CONFIG = load_config(args.config)
     # Рядом с конфигом лежат служебные файлы агента: список использованных разрешений (exec_used.json).
     CONFIG["_config_path"] = args.config
+    CONFIG["_ready"] = ensure_ready(args.config)     # exec и секрет рук — доставкой, а не человеком (4872)
 
     # Агент живёт задачей планировщика под pythonw: консоли нет (sys.stderr = None), журнал —
     # только файл, по суткам, 14 дней (logfile_days), иначе за полгода вырастет без предела.
