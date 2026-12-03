@@ -57,20 +57,31 @@ GET /rlab — что стоит, что лежит рядом, журнал вы
 берётся из текущей версии, а `listing_tool` из agent.ini остаётся запасным путём. Код САМОЙ станции агент
 только складывает (POST /station/release) — применяет его station_update.py: то, что обновляет, само себя
 не обновляет.
+
+1.9 (задача 4820) — руки станции: POST /hands/<действие> и GET /hands/<id>. Агент живёт в служебной сессии
+Windows и окнам PC-3000 послать ничего не может, поэтому действия комплекса выполняет помощник Recovery Lab
+(`modules/pc3000/hands.py`) в сессии пользователя с наивысшими правами, а агент только кладёт подписанную
+заявку в `hands_dir\\in` и забирает ответ из `hands_dir\\out`. В /health появился блок `hands` — по нему видно,
+есть ли «руки» на станции. Вместе с этим на станцию вернулась проверка разрешений сервера у /exec (#4570):
+её код был в агенте 1.8 (`SaaS SC\\tools\\lab_agent`), а в этот репозиторий при переносе не попал — боевая
+LAB-2 на 1.7.1 выполняла команды без разрешения (проба 02.12.2026 ~17:50: /health без `exec_approval`).
 """
 
 import argparse
 import configparser
+import hashlib
 import hmac
 import json
 import logging
 import logging.handlers
 import os
 import re
+import secrets
 import shutil
 import ssl
 import sys
 import threading
+import time
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -98,20 +109,295 @@ LOG_TAIL_BYTES = 256 * 1024
 MAX_LOG_LINES = 500
 _APPEND_LOCK = threading.Lock()
 
-VERSION = "1.7.1"  # 1.61 (листинги по кнопке, монитор PC-3000) + версии Recovery Lab от сервера (задача 4688)
+VERSION = "1.9"  # 1.7.1 (версии Recovery Lab от сервера) + руки станции и разрешения сервера (задачи 4820, 4570)
 
-# ── Запуск команд с нашего сервера (1.6, #4279) ──
+# ── Запуск команд с нашего сервера (1.6, #4279; разрешение — 1.8/#4570, вернулось в 1.9) ──
 # Виктор 26.11 ~16:28 на вопрос, что разрешить агенту станции LAB-2: «Любая команда». На Windows 8.1 Claude не
 # встаёт, поэтому думает Claude на сервере, а станция исполняет. Включается ТОЛЬКО строкой `exec = on` в agent.ini
 # станции: обновлятор везёт этот код на все станции, а без строки ручки нет (404) — LAB-VLAD её не получает молча.
 # Защита та же, что у всех ручек: allow_ips + токен + пиннинг сертификата. Каждая команда — строкой в журнал.
+#
+# #4570. Виктор 01.12 ~16:20: «осторожнее с командной строкой… чтобы в случае чего нам все не угробилось».
+# Токена и списка IP недостаточно: их имеет любой код на сервере, в том числе сессия, которая решила «прибраться».
+# Поэтому команда исполняется только с РАЗРЕШЕНИЕМ: одноразовый номер (nonce), отпечаток текста команды и подпись.
+# Нет разрешения, подпись не сошлась, текст подменили, номер уже использован или срок вышел → 403, команда не
+# запускается. Ключ подписи — из токена станции, поэтому новый секрет на станцию ставить не нужно.
+# Эти проверки были в агенте 1.8 (`SaaS SC\tools\lab_agent\agent.py`), но в этот репозиторий при переносе кода
+# станции не попали, и боевая LAB-2 на 1.7.1 выполняла команды сервера без разрешения вовсе. Сервер при этом
+# разрешение выписывал и слал всегда (`dashboard/lab_exec_gate._exec_on_station`) — ломать его нечем.
 EXEC_MAX_OUT = 2_000_000          # байт stdout/stderr в ответе; дальше — обрезано, truncated = true
 EXEC_MAX_TIMEOUT = 3600           # сек; по истечении дерево процессов убивается (taskkill /T /F)
 EXEC_DEFAULT_TIMEOUT = 120
 
+EXEC_USED_FILE = "exec_used.json"
+EXEC_APPROVAL_TTL = 300           # сек: разрешение выписывается в момент нажатия и идёт на станцию сразу
+# Сколько использованных номеров помним. Старые можно забывать безопасно: срок разрешения — 300 с, и забытый
+# номер к тому времени не годен уже по времени выписки.
+EXEC_USED_KEEP = 2000
+EXEC_NONCE_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
+EXEC_SIGNED_FIELDS = ("nonce", "fingerprint", "issued_at", "by", "request_id")
+_EXEC_USED_LOCK = threading.Lock()
+
 
 def exec_enabled() -> bool:
     return str(CONFIG.get("exec", "")).strip().lower() in ("on", "true", "1", "yes")
+
+
+def exec_key() -> bytes:
+    """Ключ подписи разрешений. Выводится из токена станции, а не равен ему: токен ходит в каждом запросе,
+    а ключ не покидает станцию и сервер."""
+    return hmac.new((CONFIG.get("token") or "").encode("utf-8"), b"lab-exec-approval-v1", hashlib.sha256).digest()
+
+
+def cmd_fingerprint(cmd: str, shell: str, cwd: str | None) -> str:
+    """Отпечаток ровно того, что выполнится. Разрешение привязано к нему — подменить текст команды после
+    нажатия нельзя: отпечаток не сойдётся."""
+    body = "\n".join([(shell or "cmd").strip().lower(), (cwd or "").strip(), cmd or ""])
+    return hashlib.sha256(body.encode("utf-8")).hexdigest()
+
+
+def approval_signature(appr: dict) -> str:
+    payload = json.dumps({k: appr.get(k) for k in EXEC_SIGNED_FIELDS},
+                         ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hmac.new(exec_key(), payload, hashlib.sha256).hexdigest()
+
+
+def _exec_used_path() -> Path:
+    return Path(CONFIG.get("_config_path") or "agent.ini").resolve().with_name(EXEC_USED_FILE)
+
+
+def _exec_used_load() -> list:
+    try:
+        got = json.loads(_exec_used_path().read_text(encoding="utf-8"))
+        return [x for x in (got.get("used") or []) if isinstance(x, list) and len(x) == 2]
+    except FileNotFoundError:
+        return []
+    except Exception as e:
+        # Файл потерян или испорчен — считаем, что ничего не использовано: иначе станция встанет совсем.
+        # Защита от повтора остаётся на сервере (одна заявка — одно разрешение) и в сроке (TTL).
+        log.warning("список использованных разрешений не прочитан (%s) — начинаю с пустого", e)
+        return []
+
+
+def exec_nonce_used(nonce: str) -> bool:
+    """Был ли этот номер уже предъявлен. Читает файл, поэтому видит и номера до перезапуска агента."""
+    return any(x[0] == nonce for x in _exec_used_load())
+
+
+def exec_use_nonce(nonce: str, now: float | None = None) -> bool:
+    """Отметить номер использованным. False — уже был (повтор того же разрешения). Отметка ставится ДО
+    запуска команды: упавшая посреди работы команда второй раз не пойдёт."""
+    ts = int(now if now is not None else time.time())
+    with _EXEC_USED_LOCK:
+        used = _exec_used_load()
+        if any(x[0] == nonce for x in used):
+            return False
+        used.append([nonce, ts])
+        used = used[-EXEC_USED_KEEP:]
+        path = _exec_used_path()
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"used": used}, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, path)
+    return True
+
+
+def check_approval(appr: dict, cmd: str, shell: str, cwd: str | None, now: float | None = None) -> str:
+    """Годно ли разрешение сервера. Пустая строка — годно; иначе причина отказа (её же видит человек).
+    Номер здесь не расходуется: сначала проверяем всё, тратим — перед запуском."""
+    if not isinstance(appr, dict) or not appr:
+        return "разрешения нет"
+    nonce = str(appr.get("nonce") or "")
+    if not EXEC_NONCE_RE.match(nonce):
+        return "номер разрешения не в том виде"
+    if not (CONFIG.get("token") or ""):
+        return "у станции нет токена — проверить подпись нечем"
+    try:
+        issued = int(appr.get("issued_at") or 0)
+    except (TypeError, ValueError):
+        return "время выписки не число"
+    age = int(now if now is not None else time.time()) - issued
+    if issued <= 0 or age > EXEC_APPROVAL_TTL or age < -60:
+        return f"срок разрешения вышел (выписано {age} с назад, годно {EXEC_APPROVAL_TTL} с)"
+    want = cmd_fingerprint(cmd, shell, cwd)
+    if str(appr.get("fingerprint") or "") != want:
+        return "разрешение выдано на другую команду"
+    if not hmac.compare_digest(str(appr.get("signature") or ""), approval_signature(appr)):
+        return "подпись не сошлась"
+    if exec_nonce_used(nonce):
+        return "разрешение уже использовано"
+    return ""
+
+
+# ── Руки станции: заявки помощнику PC-3000 (1.9, задача 4820) ──
+# Агент работает задачей «вне входа» — служебная сессия Windows (сессия 0). Рабочего стола пользователя оттуда
+# не видно, и окнам PC-3000 (они от администратора) ничего не послать: мешает защита Windows UIPI. Поэтому
+# действия комплекса выполняет помощник Recovery Lab (`modules/pc3000/hands.py`) в сессии пользователя с
+# наивысшими правами, а общение — папкой-очередью: файл в папке ни сессией, ни уровнем прав не ограничен.
+#
+# Чего агент НЕ делает:
+#   • не решает, можно ли действие: белый список и запреты — `catalog.py` + `guard.check` на станции. Второго
+#     списка здесь нет специально, иначе списки разошлись бы;
+#   • не передаёт ни `hwnd` окна, ни ID пункта меню, ни путь скрипта: hwnd и ID меняются от запуска к запуску
+#     (в живых окнах 63 из 254 ID означают разные пункты), а скрипт помощник берёт из своей папки. По сети —
+#     только номер порта и текст пути пункта меню;
+#   • не выписывает разрешений: их выдаёт сервер после нажатия Виктора, агент их только проверяет (он один
+#     знает токен станции) — поэтому помощник второй проверки подписи сервера не делает.
+HANDS_PROTOCOL = 1                       # версия протокола очереди; та же у помощника (`hands.PROTOCOL`)
+HANDS_DEFAULT_DIR = r"%ProgramData%\rlab\pc3000\hands"
+HANDS_IN = "in"
+HANDS_OUT = "out"
+HANDS_STATE_FILE = "state.json"
+HANDS_ALIVE_SEC = 60                     # отметка помощника старше — «рук» на станции считаем нет
+#: Номер заявки заодно становится именем файла, поэтому ни путей, ни точек (как `hands.ID_RE`).
+HANDS_ID_RE = re.compile(r"^[A-Za-z0-9_-]{6,64}$")
+#: Вид имени действия — это написание, а не разрешение: решает всё равно `guard.check` по `catalog.ACTIONS`.
+HANDS_ACTION_RE = re.compile(r"^[a-z][a-z0-9_]{1,30}(\.[a-z][a-z0-9_]{1,30}){0,2}$")
+#: «Оболочка» в отпечатке разрешения: отличает заявку рук от командной строки, чтобы разрешение, выписанное
+#: на команду, нельзя было предъявить рукам (и наоборот).
+HANDS_SHELL = "hands"
+#: Эти параметры по сети не принимаются совсем (см. выше). `hwnd` помощник отвергает и сам, но лучше отказать
+#: до записи заявки: иначе номер разрешения сгорел бы зря.
+HANDS_NET_FORBIDDEN = ("hwnd", "script")
+
+
+def hands_secret() -> str:
+    """Секрет канала «агент → помощник». Пусто — ручек рук нет (404): подписать заявку нечем."""
+    return str(CONFIG.get("hands_secret") or "").strip()
+
+
+def hands_enabled() -> bool:
+    return bool(hands_secret())
+
+
+def hands_dir() -> Path:
+    """Корень очереди заявок. Ту же папку вычисляет помощник (настройка `pc3000_hands_dir`)."""
+    return Path(os.path.expandvars(str(CONFIG.get("hands_dir") or HANDS_DEFAULT_DIR)))
+
+
+def hands_cmd_text(action: str, params: dict | None) -> str:
+    """То, на что сервер выписывает разрешение: действие и его параметры одной строкой, в одном и том же виде.
+    Отпечаток считает та же `cmd_fingerprint`, что и для команд, — значит и срок, и подпись, и одноразовость
+    у рук ровно те же (`shell` = «hands»)."""
+    body = json.dumps(dict(params or {}), ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return f"{action}\n{body}"
+
+
+def hands_sign(request: dict) -> str:
+    """Подпись заявки: HMAC-SHA256 от всех полей, кроме самой подписи. Канон — тот же, что у помощника
+    (`hands.canonical`): без него подпись не сошлась бы из-за порядка ключей или пробелов."""
+    body = {k: v for k, v in dict(request).items() if k != "подпись"}
+    payload = json.dumps(body, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hmac.new(hands_secret().encode("utf-8"), payload, hashlib.sha256).hexdigest()
+
+
+def hands_request(action: str, params: dict | None, appr: dict, *, engineer_who: str = "", actor: str = "",
+                  ident: str | None = None, now: datetime | None = None) -> dict:
+    """Собрать подписанную заявку помощнику. Поля — русскими именами: их ждёт `hands.check_request`."""
+    request = {
+        "протокол": HANDS_PROTOCOL,
+        # Номер — шестнадцатеричный, а не token_urlsafe: он попадает в имя файла, в URL и в команду
+        # `cli.py hands result <id>`, а номер, начинающийся с дефиса, командная строка примет за ключ.
+        "id": ident or secrets.token_hex(9),
+        "время": (now or datetime.now(timezone.utc)).isoformat(timespec="seconds"),
+        "действие": action,
+        "параметры": dict(params or {}),
+        "разрешение": {"nonce": str(appr.get("nonce") or ""), "кто": str(appr.get("by") or ""),
+                       "когда": str(appr.get("issued_at") or "")},
+        "да-инженера": str(engineer_who or ""),
+        "кто": str(actor or "сервер"),
+    }
+    request["подпись"] = hands_sign(request)
+    return request
+
+
+def hands_put(request: dict) -> Path:
+    """Положить заявку в `in/` через .tmp + переименование: помощник не должен прочитать кусок файла."""
+    folder = hands_dir() / HANDS_IN
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / f"{request['id']}.json"
+    write_atomic(path, json.dumps(request, ensure_ascii=False).encode("utf-8"))
+    return path
+
+
+def hands_answer(ident: str) -> dict | None:
+    """Ответ помощника по номеру заявки или None, пока его нет."""
+    try:
+        got = json.loads((hands_dir() / HANDS_OUT / f"{ident}.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return got if isinstance(got, dict) else None
+
+
+def hands_queue() -> int | None:
+    """Сколько заявок ждёт помощника прямо сейчас. Считаем сами по папке: отметка помощника может быть
+    и лежалой, а очередь важна именно текущая. Папки нет — заявок нет (0); None — папку не прочитать."""
+    folder = hands_dir() / HANDS_IN
+    if not folder.is_dir():
+        return 0
+    try:
+        return sum(1 for p in folder.iterdir() if p.suffix == ".json")
+    except OSError as e:
+        log.warning("очередь рук не прочитана (%s)", e)
+        return None
+
+
+def _age_sec(when) -> int | None:
+    """Сколько секунд назад поставлена отметка времени (ISO). None — время не разобралось."""
+    try:
+        stamp = datetime.fromisoformat(str(when))
+    except (TypeError, ValueError):
+        return None
+    if stamp.tzinfo is None:
+        stamp = stamp.replace(tzinfo=timezone.utc)
+    return int((datetime.now(timezone.utc) - stamp).total_seconds())
+
+
+def hands_health() -> dict:
+    """Блок `hands` в /health: есть ли «руки» на станции и чем они заняты. Секретов здесь нет — /health
+    отвечает и с loopback, а сам секрет виден только как «задан/не задан».
+
+    Набор полей всегда один и тот же, даже когда помощника нет: сервер читает ответ по именам, и пропавшее
+    поле стоило бы ему исключения там, где надо просто показать «рук на станции нет»."""
+    try:
+        return _hands_health()
+    except Exception as e:
+        # /health роняет больше, чем кажется: по нему обновлятор решает, что версия встала, и иначе откатывает
+        # агента (`updater.install_update`). Руки — не повод откатить станцию: говорим про них ошибкой в блоке.
+        log.warning("состояние рук не прочитано: %s", e)
+        return {"enabled": hands_enabled(), "dir": str(CONFIG.get("hands_dir") or HANDS_DEFAULT_DIR),
+                "protocol": HANDS_PROTOCOL, "secret_set": hands_enabled(), "queue": None, "alive": False,
+                "age_sec": None, "session": None, "elevated": None, "pid": None, "host": None,
+                "queue_seen": None, "last_request": None, "done_since_start": None,
+                "hands_protocol": None, "hands_secret_set": None, "error": str(e)[:200]}
+
+
+def _hands_health() -> dict:
+    try:
+        was = json.loads((hands_dir() / HANDS_STATE_FILE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        was = None
+    if not isinstance(was, dict):
+        # Помощника на станции нет или он ни разу не отмечался: так и говорим, а не «наверное живой».
+        was = {}
+    age = _age_sec(was.get("время")) if was else None
+    return {
+        "enabled": hands_enabled(),
+        "dir": str(hands_dir()),
+        "protocol": HANDS_PROTOCOL,
+        "secret_set": hands_enabled(),
+        "queue": hands_queue(),
+        "alive": age is not None and age <= HANDS_ALIVE_SEC,
+        "age_sec": age,
+        "session": was.get("сессия"),                     # 0 — служебная: окон пользователя оттуда не видно
+        "elevated": was.get("права-администратора"),      # без повышения окна PC-3000 не отвечают на нажатия
+        "pid": was.get("pid"),
+        "host": was.get("хост"),
+        "queue_seen": was.get("в-очереди"),               # что видел помощник на своём последнем круге
+        "last_request": was.get("последняя-заявка"),
+        "done_since_start": was.get("выполнено-за-запуск"),
+        "hands_protocol": was.get("протокол"),
+        "hands_secret_set": was.get("секрет-задан"),
+    }
 
 
 def _decode_out(b: bytes) -> str:
@@ -128,7 +414,6 @@ def run_command(cmd: str, *, shell: str = "cmd", cwd: str | None = None,
     -EncodedCommand: так текст команды доходит как есть, без споров о кавычках командной строки."""
     import base64
     import subprocess
-    import time
     if shell == "powershell":
         script = "[Console]::OutputEncoding=[Text.Encoding]::UTF8; $ProgressPreference='SilentlyContinue'; " + cmd
         args = ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
@@ -726,6 +1011,11 @@ class Handler(BaseHTTPRequestHandler):
                             "disks_index": POOL is not None, "folder_sizes": SIZER is not None,
                             "folder_trash": TRASH is not None,
                             "delivery": bool(COPIER and COPIER.root), "exec": exec_enabled(),
+                            # станция проверяет разрешение сервера у /exec: по этому полю сервер понимает,
+                            # что кнопка Виктора действует (`lab_exec_gate._agent_requires_approval`)
+                            "exec_approval": True,
+                            # есть ли «руки» на станции: помощник PC-3000 в сессии пользователя (задача 4820)
+                            "hands": hands_health(),
                             "listings": LISTINGS is not None, "pc3000": pc3000mon is not None,
                             # какая версия Recovery Lab стоит на станции (задача 4688)
                             "rlab": None if RLAB is None else
@@ -744,6 +1034,9 @@ class Handler(BaseHTTPRequestHandler):
                     self._json({"error": "pc3000 monitor unavailable"}, 404)
                     return
                 self._json(pc3000mon.hardware(force=(q.get("refresh") or [""])[0] in ("1", "true")))
+
+            elif route.startswith("/hands/"):
+                self._get_hands(route)
 
             elif route == "/listings":
                 if LISTINGS is None:
@@ -918,6 +1211,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._post_rlab(route)
             elif route == "/exec":
                 self._post_exec()
+            elif route.startswith("/hands/"):
+                self._post_hands(route)
             elif route.startswith("/jobs/"):
                 self._post_job_action(route)
             else:
@@ -927,8 +1222,12 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"error": str(e)[:200]}, 500)
 
     def _post_exec(self):
-        """`POST /exec {cmd, shell?: cmd|powershell, cwd?, timeout?}` — только при `exec = on` (иначе 404, как
-        будто ручки нет). Ответ — вывод команды; ошибка запуска — 500 с текстом."""
+        """`POST /exec {cmd, shell?: cmd|powershell, cwd?, timeout?, approval}` — только при `exec = on`
+        (иначе 404, как будто ручки нет). Ответ — вывод команды; ошибка запуска — 500 с текстом.
+
+        #4570: без годного разрешения сервера (`approval`) — **403**, команда не запускается. Разрешение
+        одноразовое и привязано к тексту команды, выписывает его сервер только после нажатия Виктора в Telegram
+        (`dashboard/lab_exec_gate.py`). Поэтому «любая команда» значит «любая, которую разрешил человек»."""
         if not exec_enabled():
             self._json({"error": "not found"}, 404)
             return
@@ -938,6 +1237,12 @@ class Handler(BaseHTTPRequestHandler):
         cmd = str(body.get("cmd") or "").strip()
         shell = str(body.get("shell") or "cmd").strip().lower()
         cwd = str(body.get("cwd") or "").strip() or None
+        appr = body.get("approval") if isinstance(body.get("approval"), dict) else {}
+        why = check_approval(appr, cmd, shell, cwd)
+        if why:
+            log.warning("отказ /exec без разрешения (%s): %s", why, (cmd or "")[:200].replace("\n", " ⏎ "))
+            self._json({"error": f"нет разрешения сервера: {why}", "need_approval": True}, 403)
+            return
         if not cmd:
             self._json({"error": "cmd required"}, 400)
             return
@@ -952,7 +1257,94 @@ class Handler(BaseHTTPRequestHandler):
         except (TypeError, ValueError):
             self._json({"error": "timeout — число секунд"}, 400)
             return
+        # Номер расходуется ДО запуска: повтор того же разрешения не выполнит команду второй раз, даже если
+        # первая упала или связь оборвалась на ответе.
+        if not exec_use_nonce(str(appr.get("nonce"))):
+            log.warning("отказ /exec: разрешение %s уже использовано", appr.get("nonce"))
+            self._json({"error": "нет разрешения сервера: разрешение уже использовано", "need_approval": True}, 403)
+            return
+        log.info("разрешение %s принято (разрешил: %s, заявка %s)", appr.get("nonce"),
+                 appr.get("by") or "?", appr.get("request_id") or "—")
         self._json({"ok": True, **run_command(cmd, shell=shell, cwd=cwd, timeout=timeout)})
+
+    # ── руки станции (1.9, задача 4820) ──
+
+    def _post_hands(self, route: str):
+        """`POST /hands/<действие> {params, approval, engineer_who?, by?}` — заявка помощнику PC-3000.
+
+        Агент только проверяет разрешение сервера (как у /exec) и кладёт подписанную заявку в очередь. Можно
+        ли действие, решает Recovery Lab на станции (`guard.check` по `catalog.ACTIONS`) — второго белого
+        списка здесь нет. Ответ — `{id}`; сам ответ помощника забирается `GET /hands/<id>`.
+        """
+        if not hands_enabled():
+            self._json({"error": "hands disabled (no hands_secret)"}, 404)
+            return
+        action = route[len("/hands/"):].strip().strip("/")
+        if not HANDS_ACTION_RE.match(action):
+            self._json({"error": "действие не того вида: ожидается имя как port.terminate"}, 400)
+            return
+        body = self._read_json()
+        if body is None:
+            return
+        params = body.get("params")
+        if params is None:
+            params = {}
+        if not isinstance(params, dict):
+            self._json({"error": "params — объект JSON"}, 400)
+            return
+        bad = [k for k in HANDS_NET_FORBIDDEN if k in params]
+        if bad:
+            # Проверяем до расхода номера: иначе разрешение Виктора сгорело бы на заведомо негодной заявке.
+            self._json({"error": f"по сети не передаётся: {', '.join(bad)}. hwnd и ID пункта меню меняются от "
+                                 f"запуска к запуску, путь скрипта помощник берёт из своей папки — укажите "
+                                 f"порт (port) и текст пути пункта меню", "need_approval": False}, 400)
+            return
+        appr = body.get("approval") if isinstance(body.get("approval"), dict) else {}
+        why = check_approval(appr, hands_cmd_text(action, params), HANDS_SHELL, None)
+        if why:
+            log.warning("отказ /hands/%s без разрешения: %s", action, why)
+            self._json({"error": f"нет разрешения сервера: {why}", "need_approval": True}, 403)
+            return
+        # Номер расходуется ДО записи заявки — ровно как у /exec: заявка, положенная в очередь, уже не
+        # отменяется, и повтор того же разрешения не должен нажать в окнах второй раз.
+        if not exec_use_nonce(str(appr.get("nonce"))):
+            log.warning("отказ /hands/%s: разрешение %s уже использовано", action, appr.get("nonce"))
+            self._json({"error": "нет разрешения сервера: разрешение уже использовано", "need_approval": True}, 403)
+            return
+        request = hands_request(action, params, appr, engineer_who=str(body.get("engineer_who") or ""),
+                                actor=str(body.get("by") or "сервер"))
+        try:
+            hands_put(request)
+        except OSError as e:
+            # Номер уже израсходован, а заявки нет: повторить по тому же разрешению нельзя, нужна новая заявка.
+            log.exception("заявка рук не положена в очередь")
+            self._json({"error": f"очередь рук недоступна ({e}) — разрешение израсходовано, нужна новая заявка",
+                        "id": request["id"]}, 500)
+            return
+        log.info("заявка рук %s: действие %s, разрешил %s (заявка сервера %s)", request["id"], action,
+                 appr.get("by") or "?", appr.get("request_id") or "—")
+        hands = hands_health()
+        self._json({"ok": True, "id": request["id"], "action": action, "at": request["время"],
+                    # живы ли «руки» прямо сейчас: ответа не будет, пока помощник не запущен
+                    "hands_alive": hands.get("alive"), "queue": hands.get("queue")})
+
+    def _get_hands(self, route: str):
+        """`GET /hands/<id>` — ответ помощника как есть (вердикт, причина, запись журнала, снимки до и после)
+        или 404, пока ответа нет: заявка может ждать своей очереди или выполняться."""
+        if not hands_enabled():
+            self._json({"error": "hands disabled (no hands_secret)"}, 404)
+            return
+        ident = route[len("/hands/"):].strip().strip("/")
+        if not HANDS_ID_RE.match(ident):
+            self._json({"error": "номер заявки не того вида"}, 400)
+            return
+        answer = hands_answer(ident)
+        if answer is None:
+            hands = hands_health()
+            self._json({"error": "ответа ещё нет", "id": ident, "hands_alive": hands.get("alive"),
+                        "queue": hands.get("queue")}, 404)
+            return
+        self._json(answer)
 
     # ── версии Recovery Lab на станции (1.7, задача 4688) ──
 
@@ -1294,6 +1686,8 @@ def main():
 
     global CONFIG
     CONFIG = load_config(args.config)
+    # Рядом с конфигом лежат служебные файлы агента: список использованных разрешений (exec_used.json).
+    CONFIG["_config_path"] = args.config
 
     # Агент живёт задачей планировщика под pythonw: консоли нет (sys.stderr = None), журнал —
     # только файл, по суткам, 14 дней (logfile_days), иначе за полгода вырастет без предела.
@@ -1336,9 +1730,10 @@ def main():
     server.socket = ctx.wrap_socket(server.socket, server_side=True)
 
     allow = CONFIG.get("allow_ips", "")
-    log.info("агент «%s» слушает :%d | корни: %s | allow_ips: %s | задания: %s",
+    log.info("агент «%s» слушает :%d | корни: %s | allow_ips: %s | задания: %s | руки: %s",
              CONFIG.get("name", "?"), port, CONFIG.get("data_roots"),
-             allow or "ВСЕ (небезопасно)", CONFIG.get("jobs_dir") or "выключены (нет jobs_dir)")
+             allow or "ВСЕ (небезопасно)", CONFIG.get("jobs_dir") or "выключены (нет jobs_dir)",
+             f"{hands_dir()}" if hands_enabled() else "выключены (нет hands_secret)")
     try:
         server.serve_forever()
     except KeyboardInterrupt:
