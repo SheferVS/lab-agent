@@ -152,6 +152,33 @@ def test_уборка_не_трогает_текущую_прошлую_и_св�
     assert rel.rollback()[1] is None, "после уборки откат по-прежнему возможен"
 
 
+def test_исполнитель_из_версии_поднимается_без_текущей_папки_в_sys_path(tmp_path, monkeypatch):
+    """Встраиваемый Python станции (python312._pth) не кладёт текущую папку в sys.path при `-m`:
+    03.12 на LAB-VLAD `rlab.py --runner` падал «No module named 'station'» (заявки ворот 12 и 13,
+    задача 4872), и исполнитель из выкаченной версии не поднимался. Здесь то же поведение включает
+    PYTHONSAFEPATH=1 (Python 3.11+) — дочерний процесс его наследует, как наследовал бы ._pth."""
+    rel = rlab.Releases(tmp_path / "rlab")
+    marker = tmp_path / "ran.json"
+    runner = ("import json, sys\n"
+              "json.dump({'argv': sys.argv[1:], 'name': __name__, 'file': __file__},\n"
+              "          open(%r, 'w', encoding='utf-8'))\n" % str(marker))
+    files = release_files() | {"station/__init__.py": "", "station/runner.py": runner}
+    _, err = rel.receive("5555eeee", make_zip(files), by="тест")
+    assert err is None, err
+    assert rel.activate("5555eeee", by="тест")[1] is None
+    ini = tmp_path / "agent.ini"
+    ini.write_text("[agent]\nrlab_root = %s\n" % (tmp_path / "rlab"), encoding="utf-8")
+    monkeypatch.setenv("PYTHONSAFEPATH", "1")
+
+    rc = rlab.main(["--config", str(ini), "--runner", "--once", "--job", "K1"])
+
+    assert rc == 0 and marker.is_file(), "исполнитель из текущей версии не запустился"
+    got = json.loads(marker.read_text(encoding="utf-8"))
+    assert got["name"] == "__main__", "модуль обязан идти как `-m`: под именем __main__"
+    assert got["argv"] == ["--once", "--job", "K1"], "аргументы после --runner — исполнителю как есть"
+    assert Path(got["file"]).resolve() == (rel.path_of("5555eeee") / "station" / "runner.py").resolve()
+
+
 def test_код_станции_только_складывается(tmp_path):
     inc = rlab.Incoming(tmp_path / "incoming")
     data = make_zip({"agent.py": "VERSION = '1.7'\n", "rlab.py": "x = 1\n"})

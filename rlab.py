@@ -79,6 +79,22 @@ def console_python() -> str:
     return str(exe)
 
 
+#: Запуск модуля версии Recovery Lab — то же, что `python -m <модуль>`, но папка версии кладётся в
+#: sys.path явно. Встраиваемый Python станции (python312._pth) при `-m` текущую папку в sys.path не
+#: кладёт и PYTHONPATH не читает, поэтому `python -m station.runner` с cwd = папка версии падал
+#: «No module named 'station'» (LAB-VLAD 03.12.2026, заявки ворот 12 и 13, задача 4872) — и исполнитель
+#: из выкаченной версии не поднимался вовсе. Тот же случай, что у agent.py 18.11: там его лечит
+#: строка sys.path.insert в самом файле.
+RUN_MODULE = ("import runpy, sys; sys.path.insert(0, sys.argv[1]); m = sys.argv[2]; "
+              "sys.argv = [m] + sys.argv[3:]; runpy.run_module(m, run_name='__main__', alter_sys=True)")
+
+
+def module_cmd(release: Path, module: str, *args: str, python: str | None = None) -> list[str]:
+    """Командная строка «модуль из папки версии»: `python -c RUN_MODULE <папка> <модуль> <аргументы>`.
+    Работает одинаково на обычном и на встраиваемом Python и не зависит от текущей папки."""
+    return [python or console_python(), "-c", RUN_MODULE, str(release), module, *args]
+
+
 def safe_members(z: zipfile.ZipFile) -> tuple[list[tuple[zipfile.ZipInfo, str]], str | None]:
     """Файлы архива как (запись, путь внутри версии). Отказ — всё, что умеет писать мимо папки:
     `..`, абсолютный путь, буква диска, ссылка. `git archive --prefix=` и архивы GitHub кладут всё
@@ -505,8 +521,7 @@ def main(argv: list[str] | None = None) -> int:
             print("версии Recovery Lab на станции нет — выкатите её с сервера "
                   "(scripts/station_deploy.py --ref …)", file=sys.stderr)
             return 3
-        cmd = [console_python(), "-m", "station.runner", *rest]
-        return subprocess.call(cmd, cwd=str(cur))
+        return subprocess.call(module_cmd(cur, "station.runner", *rest), cwd=str(cur))
     if cur is None:
         print("нет", file=sys.stderr)
         return 3
