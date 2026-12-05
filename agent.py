@@ -65,6 +65,12 @@ Windows и окнам PC-3000 послать ничего не может, по�
 есть ли «руки» на станции. Вместе с этим на станцию вернулась проверка разрешений сервера у /exec (#4570):
 её код был в агенте 1.8 (`SaaS SC\\tools\\lab_agent`), а в этот репозиторий при переносе не попал — боевая
 LAB-2 на 1.7.1 выполняла команды без разрешения (проба 02.12.2026 ~17:50: /health без `exec_approval`).
+
+1.10.2 (задача 4879) — «станция занята» только по живой работе. Раньше переключение версии держала любая
+папка дела с отметкой `running`, и зависшие отметки (LAB-VLAD: K46691 с 20.11, K46749 с 30.11 при живом
+исполнителе с `jobs_running: []`) держали каждую выкатку навсегда. Теперь занятость (station_load) — идущий
+листинг, дело из `jobs_running` живого исполнителя (свежий пульс или жив его процесс) и отметка, по которой
+исполнитель писал не дольше `busy_stale_min` (2 ч) назад; остальное — `stale` в GET /rlab, переключение не держит.
 """
 
 import argparse
@@ -109,7 +115,7 @@ LOG_TAIL_BYTES = 256 * 1024
 MAX_LOG_LINES = 500
 _APPEND_LOCK = threading.Lock()
 
-VERSION = "1.10.1"  # 1.10 (exec и секрет рук доставкой, блок who — 4872) + лаунчер исполнителя без `-m` для встраиваемого Python (4872)
+VERSION = "1.10.2"  # 1.10.1 (exec и секрет рук доставкой, блок who, лаунчер без `-m` — 4872) + занятость станции только по живой работе (4879)
 
 # ── Запуск команд с нашего сервера (1.6, #4279; разрешение — 1.8/#4570, вернулось в 1.9) ──
 # Виктор 26.11 ~16:28 на вопрос, что разрешить агенту станции LAB-2: «Любая команда». На Windows 8.1 Claude не
@@ -525,6 +531,11 @@ INCOMING = None    # rlab.Incoming — присланный сервером к�
 
 # Задание станции «в работе»: исполнитель держит папку и пишет в неё — такую папку не переносим и не удаляем.
 ACTIVE_JOB_STATES = {"queued", "running", "waiting_answer", "waiting_selection", "cancel_requested"}
+# Отметки, под которыми исполнитель читает носитель или образ клиента, — версию под ними не переключаем, пока
+# исполнитель по делу пишет (station_load). Ожидание ответа или выбора клиента — не чтение.
+BUSY_JOB_STATES = ("running", "cancel_requested", "extracting")
+BUSY_STALE_SEC = 2 * 3600   # без записей исполнителя дольше — отметка зависла (как STALE_JOB_SEC в station/runner_task.py, 4828)
+PID_BORN_SLACK_SEC = 5      # процесс создан позже записи пульса больше чем на это — номер уже не исполнителя
 PATH_RE = re.compile(r"^[A-Za-z]:[\\/]")
 
 try:                # монитор PC-3000 по заголовкам окон + опись плат ACE — только чтение
@@ -555,24 +566,191 @@ def pc3000_annotate(snap: dict) -> dict:
     return snap
 
 
-def station_busy() -> list[str]:
-    """Чем станция занята прямо сейчас. Пока она читает носитель или образ клиента, версию Recovery Lab
-    под ней не переключаем и не откатываем (ТЗ 4688, границы: «не перезапускать, пока идёт листинг или
-    задание по носителю клиента»)."""
+def runner_pid_alive(pid, born_before: float | None = None) -> bool:
+    """Жив ли процесс исполнителя с номером из его пульса (`_runner.json: pid`).
+
+    Приём тот же, что у сторожа станции в Recovery Lab (`station/watch.py: pid_alive`): на Windows НЕ
+    `os.kill(pid, 0)` — там это TerminateProcess, проверка убила бы исполнителя; поэтому OpenProcess и
+    ожидание с нулевым таймаутом. Сверх того — защита от переиспользованного номера: процесс, созданный
+    позже `born_before` (когда пульс был записан), этот пульс не писал, то есть исполнителя с таким номером
+    уже нет, а номер достался другой программе. Время создания узнать не вышло — считаем живым: по
+    границе ТЗ 4688 лучше лишний раз не переключить, чем переключить под чтением носителя.
+    """
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if pid <= 0:
+        return False
+    if os.name != "nt":
+        try:
+            os.kill(pid, 0)
+        except PermissionError:
+            return True
+        except OSError:
+            return False
+        return True
+    import ctypes
+    from ctypes import wintypes
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)   # своя копия: прототипы не трогают windll.kernel32
+    k32.OpenProcess.restype = wintypes.HANDLE
+    k32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+    k32.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+    k32.CloseHandle.argtypes = (wintypes.HANDLE,)
+    ft = ctypes.c_ulonglong
+    k32.GetProcessTimes.argtypes = (wintypes.HANDLE,) + (ctypes.POINTER(ft),) * 4
+    SYNCHRONIZE, QUERY_LIMITED, WAIT_TIMEOUT, ACCESS_DENIED = 0x00100000, 0x1000, 0x102, 5
+    handle = k32.OpenProcess(SYNCHRONIZE | QUERY_LIMITED, False, pid)
+    if not handle:
+        # нет доступа — процесс есть (чужой и защищённый); нет такого номера — ERROR_INVALID_PARAMETER
+        return ctypes.get_last_error() == ACCESS_DENIED
+    try:
+        if k32.WaitForSingleObject(handle, 0) != WAIT_TIMEOUT:
+            return False                       # процесс закончился, остался только его объект
+        if born_before is None:
+            return True
+        created, t1, t2, t3 = ft(), ft(), ft(), ft()
+        if not k32.GetProcessTimes(handle, ctypes.byref(created), ctypes.byref(t1), ctypes.byref(t2),
+                                   ctypes.byref(t3)):
+            return True
+        created_unix = created.value / 1e7 - 11644473600       # FILETIME: сотни нс от 1601-01-01
+        return created_unix <= born_before + PID_BORN_SLACK_SEC
+    finally:
+        k32.CloseHandle(handle)
+
+
+def _iso_ts(raw) -> float | None:
+    """`2026-11-20T12:18:33Z` → секунды эпохи; не то — None."""
+    try:
+        return datetime.strptime(str(raw), "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp()
+    except (ValueError, TypeError):
+        return None
+
+
+def _led_jobs(pulse: dict) -> list[str]:
+    """Дела, которые исполнитель называет в пульсе своими (`jobs_running`): номер или {job_id|id: …}."""
     out = []
+    items = pulse.get("jobs_running")
+    for it in items if isinstance(items, (list, tuple)) else []:
+        ref = (it.get("job_id") or it.get("id")) if isinstance(it, dict) else it
+        if isinstance(ref, (str, int)) and str(ref):
+            out.append(str(ref))
+    return out
+
+
+def station_load(now: float | None = None) -> dict:
+    """Чем станция занята прямо сейчас (`busy`) — и что только похоже на занятость (`stale`).
+
+    Под `busy` версию Recovery Lab не переключаем и не откатываем (ТЗ 4688, границы: «не перезапускать,
+    пока идёт листинг или задание по носителю клиента»). Это:
+      - идущий листинг — процесс построителя, который агент запустил сам и который ещё жив;
+      - дело из пульса исполнителя (`_runner.json: jobs_running`), пока исполнитель жив: пульс свежий
+        ИЛИ жив его процесс (`pid`). Одного `alive` мало: во время долгого дела исполнитель Recovery Lab
+        пульс не обновляет (`station/runner.py: spawn_and_watch`), и через три опроса пульс «гаснет»
+        под идущим чтением носителя;
+      - `jobs_active` > 0 в свежем пульсе без имён дел (исполнитель 1.3);
+      - отметка `running` / `cancel_requested` / `extracting` в папке дела, по которой исполнитель
+        писал (`state.json`, `events.jsonl`) не раньше BUSY_STALE_SEC назад — дело кто-то ведёт.
+    `stale` — отметка «в работе», которую исполнитель не ведёт и по которой давно ничего не писал: её
+    оставил упавший или перезапущенный посреди дела исполнитель, и сама она не снимется. Переключение
+    она не держит (задача 4879: на LAB-VLAD K46691 с 20.11 и K46749 с 30.11 при живом исполнителе с
+    `jobs_running: []` держали каждую выкатку), а видна в GET /rlab — разбирает её человек.
+    """
+    now = time.time() if now is None else now
+    busy: list[str] = []
+    stale: list[str] = []
     if LISTINGS is not None:
         try:
-            out += [f"идёт листинг {it.get('id')}" for it in LISTINGS.list() if it.get("running")]
+            busy += [f"идёт листинг {it.get('id')}" for it in LISTINGS.list() if it.get("running")]
         except OSError as e:
             log.warning("не прочитать идущие листинги (%s)", e)
     root = jobs_root()
-    if root is not None and root.is_dir():
-        for d in sorted(root.iterdir()):
-            if not d.is_dir() or not JOB_ID_RE.match(d.name) or not (d / "job.json").is_file():
-                continue
-            if job_status(d, 0)["state"] in ("running", "cancel_requested"):
-                out.append(f"задание {d.name} в работе")
+    if root is None or not root.is_dir():
+        return {"busy": busy, "stale": stale}
+
+    pulse = runner_pulse(now) or {}
+    led, live = _led_jobs(pulse), False
+    if pulse.get("alive"):
+        live, how = True, f"пульс {pulse.get('age_sec')} с назад"
+    elif led and runner_pid_alive(pulse.get("pid"), _iso_ts(pulse.get("at"))):
+        live, how = True, f"пульс {pulse.get('age_sec')} с назад, но процесс {pulse.get('pid')} жив"
+    if live:
+        busy += [f"исполнитель ведёт задание {j} ({how})" for j in led]
+    if pulse.get("alive") and not led:
+        # Исполнитель 1.3 (LAB-VLAD) считает в пульсе `jobs_active` — то, что ведёт сам (05.12: 0 при двух
+        # зависших `running`). Число без имён — тоже работа: лучше не переключить, чем угадать.
+        try:
+            active = int(pulse.get("jobs_active") or 0)
+        except (TypeError, ValueError):
+            active = 0
+        if active > 0:
+            busy.append(f"исполнитель {pulse.get('version') or ''} ведёт дел: {active} (jobs_active, {how})")
+
+    limit = busy_stale_sec()
+    for d in sorted(root.iterdir()):
+        if not d.is_dir() or not JOB_ID_RE.match(d.name) or not (d / "job.json").is_file():
+            continue
+        if live and d.name in led:
+            continue                                   # уже названо выше — по пульсу
+        state = job_state(d)
+        if state not in BUSY_JOB_STATES:
+            continue
+        last = _executor_wrote_at(d, now)
+        if last is not None and now - last <= limit:
+            busy.append(f"задание {d.name} в работе ({state}, исполнитель писал {int((now - last) // 60)} мин назад)")
+        elif last is None:
+            stale.append(f"задание {d.name}: отметка {state}, а исполнитель по нему ничего не писал — "
+                         f"переключение не держит")
+        else:
+            who = (f"исполнитель, который его вёл (pid {pulse.get('pid')}), не работает" if d.name in led
+                   else "в пульсе исполнителя его нет")
+            stale.append(f"задание {d.name}: застряло с {_mtime_iso(last)} (отметка {state}, "
+                         f"{_age_text(now - last)} без записей исполнителя, {who}) — переключение не держит")
+    return {"busy": busy, "stale": stale}
+
+
+def _executor_wrote_at(d: Path, now: float) -> float | None:
+    """Когда исполнитель последний раз писал по делу: `state.json` и `events.jsonl` пишет только он
+    (`job.json` и `cancel` — агент, по ним «живость» дела не видна). Файл есть, а `stat` не прошёл — его
+    как раз подменяют записью: считаем, что пишут сейчас. Ничего не писал — None."""
+    out = None
+    for p in (d / "state.json", d / "events.jsonl"):
+        try:
+            t = p.stat().st_mtime
+        except FileNotFoundError:
+            continue
+        except OSError:
+            t = now
+        out = t if out is None else max(out, t)
     return out
+
+
+def _age_text(sec: float) -> str:
+    """Сколько стоит отметка — по-человечески: часы, а с двух суток — сутки."""
+    hours = int(sec // 3600)
+    return f"{hours} ч" if hours < 48 else f"{hours // 24} сут"
+
+
+def station_busy() -> list[str]:
+    """Только живая работа станции — её спрашивают `rlab.Releases.activate/rollback` (busy_fn)."""
+    return station_load()["busy"]
+
+
+def stale_note(what: str) -> list[str]:
+    """Переключили или откатили при зависших отметках — в журнал агента, какими они были: раньше такие
+    отметки переключение держали, и след решения должен остаться на станции (4879)."""
+    stale = station_load()["stale"]
+    if stale:
+        log.warning("%s при зависших отметках (переключение они не держат): %s", what, "; ".join(stale))
+    return stale
+
+
+def busy_stale_sec() -> float:
+    """Через сколько без записей исполнителя отметка «в работе» считается зависшей (`busy_stale_min`)."""
+    try:
+        return max(60.0, float(CONFIG.get("busy_stale_min", BUSY_STALE_SEC / 60)) * 60)
+    except (TypeError, ValueError):
+        return float(BUSY_STALE_SEC)
 
 
 def setup_rlab() -> None:
@@ -833,8 +1011,8 @@ def append_once(path: Path, key: str, record: dict) -> bool:
         return True
 
 
-def job_status(d: Path, since: int) -> dict:
-    """Состояние задания и события с seq > since (не больше MAX_EVENTS_PER_REPLY)."""
+def job_state(d: Path) -> str:
+    """Состояние задания: `state.json` исполнителя, поверх — `cancel` агента. События не читаются."""
     state = "queued"
     st_file = d / "state.json"
     if st_file.exists():
@@ -844,6 +1022,12 @@ def job_status(d: Path, since: int) -> dict:
             pass
     if (d / "cancel").exists() and state in ("queued", "running", "waiting_answer", "waiting_selection"):
         state = "cancel_requested"
+    return state
+
+
+def job_status(d: Path, since: int) -> dict:
+    """Состояние задания и события с seq > since (не больше MAX_EVENTS_PER_REPLY)."""
+    state = job_state(d)
     events = [e for e in read_jsonl(d / "events.jsonl")
               if isinstance(e.get("seq"), int) and e["seq"] > since]
     events.sort(key=lambda e: e["seq"])
@@ -906,10 +1090,10 @@ def list_job_files(d: Path, max_entries: int = MAX_JOB_FILES) -> dict:
     return {"job_id": d.name, "files": files, "count": len(files), "truncated": truncated}
 
 
-def runner_pulse() -> dict | None:
+def runner_pulse(now: float | None = None) -> dict | None:
     """`jobs_dir/_runner.json` исполнителя (он перезаписывает его каждый проход) + жив ли он.
 
-    Мёртв — если `at` старше трёх `poll_seconds` (договорённость со станцией 17.11).
+    Мёртв — если `at` старше трёх `poll_seconds` (договорённость со станцией 17.11). `now` — для проверок.
     """
     root = jobs_root()
     if root is None:
@@ -924,12 +1108,13 @@ def runner_pulse() -> dict | None:
     if not isinstance(data, dict):
         return {"present": True, "alive": False, "error": "не объект"}
     alive, age = False, None
-    try:
-        at = datetime.strptime(str(data.get("at")), "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
-        age = (datetime.now(timezone.utc) - at).total_seconds()
-        alive = age <= 3 * float(data.get("poll_seconds") or 60)
-    except (ValueError, TypeError):
-        pass
+    at = _iso_ts(data.get("at"))
+    if at is not None:
+        age = (time.time() if now is None else now) - at
+        try:
+            alive = age <= 3 * float(data.get("poll_seconds") or 60)
+        except (ValueError, TypeError):
+            pass
     return {"present": True, "alive": alive, "age_sec": None if age is None else int(age), **data}
 
 
@@ -1177,7 +1362,8 @@ class Handler(BaseHTTPRequestHandler):
                 if RLAB is None:
                     self._json({"error": "rlab disabled (нет rlab.py)"}, 404)
                     return
-                self._json(dict(RLAB.status(),
+                load = station_load()      # busy и stale — из одного снимка (4879)
+                self._json(dict(RLAB.status(), busy=load["busy"], stale=load["stale"],
                                 station={"revision": git_commit(), "version": VERSION,
                                          "incoming": INCOMING.items() if INCOMING else []}))
 
@@ -1467,7 +1653,8 @@ class Handler(BaseHTTPRequestHandler):
                 if err:
                     self._json({"ok": True, "release": item, "activated": False, "error": err}, 409)
                     return
-                self._json({"ok": True, "release": item, "activated": True, "rlab": st})
+                self._json({"ok": True, "release": item, "activated": True, "rlab": st,
+                            "stale": stale_note(f"переключение на {item['ref']}")})
                 return
             self._json({"ok": True, "release": item, "activated": False})
             return
@@ -1484,7 +1671,8 @@ class Handler(BaseHTTPRequestHandler):
         if err:
             self._json({"error": err}, 409)
             return
-        self._json({"ok": True, "rlab": st})
+        what = f"переключение на {st.get('current')}" if route == "/rlab/activate" else f"откат на {st.get('current')}"
+        self._json({"ok": True, "rlab": st, "stale": stale_note(what)})
 
     # ── корзина и удаление (1.5, ТЗ §3.2–3.4) ──
 
