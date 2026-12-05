@@ -58,6 +58,11 @@ SKIP_ROOT = {"system volume information", "windows", "program files", "program f
 MAX_SUBDIRS = 200          # подпапок, которые смотрим у одной папки (глубина 2 и поиск образа)
 MAX_FOLDERS = 20_000       # предел индекса — защита от тома с миллионом папок в корне
 SCAN_BUDGET_SEC = 600
+#: Записей одного каталога, которые смотрит индекс (5306, LAB-VLAD 05.12.2026). Папка заказа 45685 на G: держала
+#: 7 464 822 куска img<LBA>.bin в одном каталоге: list(os.scandir()) собирал их все в память (пик агента 8,7 ГБ),
+#: под идущим снятием на том же томе листинг шёл минутами, и проход обрывался по SCAN_BUDGET_SEC — из индекса
+#: выпадали целые тома. Теперь каталог читается потоком, а дальше предела — «больше N» (partial), не обрыв.
+MAX_DIR_ENTRIES = 100_000
 
 
 def _iso(ts: float | None) -> str | None:
@@ -176,50 +181,126 @@ def _mtime(e: os.DirEntry) -> float:
         return 0.0
 
 
-def _scandir(path: str) -> list[os.DirEntry]:
+def _scandir(path: str, limit: int | None = -1) -> list[os.DirEntry]:
+    """Записи каталога списком — только там, где их заведомо немного (корень тома, папки программы).
+    Не больше `limit`: каталог с миллионами файлов не должен ложиться в память целиком."""
+    return [e for e in _iter_dir(path, _limit(limit))]
+
+
+def _limit(limit: int | None) -> int | None:
+    """-1 — предел по умолчанию, взятый в момент вызова (MAX_DIR_ENTRIES можно поменять на ходу); None — без предела."""
+    return MAX_DIR_ENTRIES if limit == -1 else limit
+
+
+def _iter_dir(path: str, limit: int | None = None):
+    """Записи каталога по одной (os.scandir потоком), не больше `limit`; ошибка чтения — просто конец."""
     try:
         with os.scandir(path) as it:
-            return list(it)
+            for n, e in enumerate(it):
+                if limit is not None and n >= limit:
+                    return
+                yield e
     except OSError:
-        return []
+        return
 
 
-def _images_in(entries: list[os.DirEntry]) -> list[dict]:
-    """Образы среди файлов одной папки. На Windows DirEntry.stat() берётся из листинга — без лишних обращений."""
-    chunks = {"files": 0, "bytes": 0}
-    deff = {"files": 0, "bytes": 0}
-    files: list[dict] = []
-    names = set()
-    for e in entries:
-        if not e.is_file(follow_symlinks=False):
-            continue
-        name = e.name
-        names.add(name.lower())
+class _Listing:
+    """Один каталог за один проход os.scandir — без списка файлов (5306).
+
+    Держит только подпапки и паспорта (*.info), остальное считает на ходу: куски образа PC-3000, *.deff,
+    файлы-образы, самый свежий файл. Записей больше `limit` — дальше не читает и ставит `truncated`."""
+
+    def __init__(self, path: str | None = None, limit: int | None = -1, entries=None):
+        self.limit = limit = _limit(limit)
+        self.dirs: list[os.DirEntry] = []
+        self.infos: list[os.DirEntry] = []
+        self.newest: float | None = None
+        self.entries = 0
+        self.truncated = False
+        self.chunks = {"files": 0, "bytes": 0}
+        self.deff = {"files": 0, "bytes": 0}
+        self.file_images: list[dict] = []
+        self.has_map = False
+        source = entries if entries is not None else self._read(path)
+        for e in source:
+            if limit is not None and self.entries >= limit:
+                self.truncated = True
+                break
+            self.entries += 1
+            self.add(e)
+
+    @staticmethod
+    def _read(path):
         try:
-            size = e.stat(follow_symlinks=False).st_size
+            with os.scandir(path) as it:
+                yield from it
         except OSError:
-            size = 0
-        ext = os.path.splitext(name)[1].lower()
+            return
+
+    def add(self, e: os.DirEntry) -> None:
+        try:
+            if e.is_dir(follow_symlinks=False):
+                self.dirs.append(e)
+                return
+            if not e.is_file(follow_symlinks=False):
+                return
+        except OSError:
+            return
+        name = e.name
+        low = name.lower()
+        try:
+            st = e.stat(follow_symlinks=False)
+            size, mtime = st.st_size, st.st_mtime
+        except OSError:
+            size, mtime = 0, 0.0
+        if self.newest is None or mtime > self.newest:
+            self.newest = mtime
+        if low in ("head.map", "task.fdb"):
+            self.has_map = True
+        if low.endswith(".info") and len(self.infos) < 50:
+            self.infos.append(e)
+        ext = os.path.splitext(low)[1]
         if CHUNK_RE.match(name):
-            chunks["files"] += 1
-            chunks["bytes"] += size
+            self.chunks["files"] += 1
+            self.chunks["bytes"] += size
         elif ext == ".deff":
-            deff["files"] += 1
-            deff["bytes"] += size
-        elif ext in FILE_IMAGE_EXT and size >= FILE_IMAGE_MIN:
-            files.append({"kind": "file-image", "name": name, "files": 1, "bytes": size})
-    out = []
-    if chunks["files"] and ("head.map" in names or "task.fdb" in names or chunks["files"] > 1):
-        out.append({"kind": "pc3000-chunks", **chunks})
-    if deff["files"]:
-        out.append({"kind": "deff", **deff})
-    return out + files[:10]
+            self.deff["files"] += 1
+            self.deff["bytes"] += size
+        elif ext in FILE_IMAGE_EXT and size >= FILE_IMAGE_MIN and len(self.file_images) < 10:
+            self.file_images.append({"kind": "file-image", "name": name, "files": 1, "bytes": size})
+
+    def images(self) -> list[dict]:
+        more = {"partial": True, "entries_more_than": self.limit} if self.truncated else {}
+        out = []
+        if self.chunks["files"] and (self.has_map or self.chunks["files"] > 1):
+            out.append({"kind": "pc3000-chunks", **self.chunks, **more})
+        if self.deff["files"]:
+            out.append({"kind": "deff", **self.deff, **more})
+        return out + self.file_images
 
 
-def _store_files(path: str, prefix: str, ext: str) -> dict:
-    files = [e for e in _scandir(path) if e.is_file(follow_symlinks=False)
-             and e.name.lower().startswith(prefix) and e.name.lower().endswith(ext)]
-    return {"files": len(files), "bytes": sum(e.stat(follow_symlinks=False).st_size for e in files)}
+def _images_in(entries) -> list[dict]:
+    """Образы среди файлов одной папки (записи уже прочитаны). На Windows DirEntry.stat() берётся из листинга."""
+    return _Listing(entries=entries, limit=None).images()
+
+
+def _store_files(path: str, prefix: str, ext: str, limit: int | None = -1) -> dict:
+    """Файлы хранилища DE потоком, без списка; больше `limit` записей — partial."""
+    limit = _limit(limit)
+    files = total = seen = 0
+    for e in _iter_dir(path, None):
+        if limit is not None and seen >= limit:
+            return {"files": files, "bytes": total, "partial": True, "entries_more_than": limit}
+        seen += 1
+        low = e.name.lower()
+        try:
+            if not (low.startswith(prefix) and low.endswith(ext) and e.is_file(follow_symlinks=False)):
+                continue
+            total += e.stat(follow_symlinks=False).st_size
+        except OSError:
+            continue
+        files += 1
+    return {"files": files, "bytes": total}
 
 
 TASK_TYPES = {
@@ -252,16 +333,15 @@ def task_type_of(info: dict | None, images: list[dict]) -> tuple[str | None, str
 
 def describe(path: str, *, depth: int, volume: str) -> tuple[dict | None, list[os.DirEntry]]:
     """Запись индекса о папке (или None, если признаков заказа нет) + её подпапки."""
-    entries = _scandir(path)
-    subdirs = [e for e in entries if e.is_dir(follow_symlinks=False) and not e.name.startswith("$")
-               and e.name.lower() not in BACKUP_DIRS]
+    listing = _Listing(path)
+    subdirs = [e for e in listing.dirs if not e.name.startswith("$") and e.name.lower() not in BACKUP_DIRS]
+    truncated = [""] if listing.truncated else []
     name = os.path.basename(path.rstrip("\\/"))
     nums = order_nums(name)
     # время папки — по самому свежему из листинга (без открытия): «в ней сейчас пишут» видно в дашборде
-    newest = max((_mtime(e) for e in entries if e.is_file(follow_symlinks=False)), default=None)
+    newest = listing.newest
     info = None
-    infos = sorted((e for e in entries if e.is_file(follow_symlinks=False) and e.name.lower().endswith(".info")),
-                   key=lambda e: (e.name.lower() != "task.info", e.name.lower()))
+    infos = sorted(listing.infos, key=lambda e: (e.name.lower() != "task.info", e.name.lower()))
     for cand in infos[:5]:
         # *.info бывает чей угодно (игры, установщики): паспорт PC-3000 — только со строкой Source/Destin
         try:
@@ -274,7 +354,7 @@ def describe(path: str, *, depth: int, volume: str) -> tuple[dict | None, list[o
         if "source" in parsed or "destin" in parsed:
             info = {"file": cand.name, **parsed}
             break
-    images = [dict(i, where="") for i in _images_in(entries)]
+    images = [dict(i, where="") for i in listing.images()]
     de_storage = any(sd.name.lower() == "dsfstor.dsf" for sd in subdirs)     # признак задачи DE (формат 3814)
     if not (nums or info or images or de_storage):
         # образ в подпапке сам по себе папку не делает заказом: «PC3000\Tasks» с задачами внутри — не заказ,
@@ -284,10 +364,12 @@ def describe(path: str, *, depth: int, volume: str) -> tuple[dict | None, list[o
         if sd.name.lower() == "dsfstor.dsf":
             images.append(dict(_store_files(sd.path, "dsfdata_", ".dsf"), kind="de-storage", where=sd.name))
             continue
-        sub = _scandir(sd.path)
-        images += [dict(i, where=sd.name) for i in _images_in(sub)]
-        for dv in sub:                                   # <N>\DriveVersions.deff\DataFile_NNNN.deff
-            if dv.is_dir(follow_symlinks=False) and dv.name.lower() == "driveversions.deff":
+        sub = _Listing(sd.path)
+        if sub.truncated:
+            truncated.append(sd.name)
+        images += [dict(i, where=sd.name) for i in sub.images()]
+        for dv in sub.dirs:                              # <N>\DriveVersions.deff\DataFile_NNNN.deff
+            if dv.name.lower() == "driveversions.deff":
                 images.append(dict(_store_files(dv.path, "datafile_", ".deff"), kind="de-versions",
                                    where=f"{sd.name}\\{dv.name}"))
     task_type, type_note = task_type_of(info, images)
@@ -300,6 +382,9 @@ def describe(path: str, *, depth: int, volume: str) -> tuple[dict | None, list[o
            "order_nums": nums, "is_data": bool(nums and DATA_RE.search(name)), "info": info,
            "task_type": task_type, "task_type_note": type_note,
            "images": images, "subdirs": [d.name for d in subdirs[:20]], "subdirs_total": len(subdirs)}
+    if truncated:
+        # каталог больше MAX_DIR_ENTRIES: дальше предела не читали — «больше N», а не обрыв прохода (5306)
+        rec["entries_truncated"] = {"limit": MAX_DIR_ENTRIES, "where": truncated}
     return rec, subdirs
 
 
@@ -330,8 +415,8 @@ def scan(volumes: list[dict], *, skip: set[str] = frozenset(), budget_sec: float
             for sd in subdirs[:MAX_SUBDIRS]:
                 if rec and not order_nums(sd.name):
                     # содержимое заказа: внутрь не лезем, кроме подпапки со своим паспортом
-                    if not any(e.name.lower().endswith(".info") for e in _scandir(sd.path)
-                               if e.is_file(follow_symlinks=False)):
+                    if not any(e.name.lower().endswith(".info") and e.is_file(follow_symlinks=False)
+                               for e in _iter_dir(sd.path, _limit(-1))):
                         continue
                 child, _ = describe(sd.path, depth=2, volume=letter)
                 if child:
@@ -528,7 +613,7 @@ def dir_size(path: str, *, pause_each: int = SIZE_PAUSE_EACH, pause_sec: float =
     error = None
     stack = [path]
     while stack:
-        for e in _scandir(stack.pop()):
+        for e in _iter_dir(stack.pop()):                  # потоком: каталог в миллионы файлов не копится (5306)
             try:
                 if e.is_dir(follow_symlinks=False):
                     if not is_reparse(e.path):
@@ -915,7 +1000,7 @@ def _exclusive_busy(path: str, limit: int = LOCK_PROBE_FILES) -> str | None:
     GENERIC_READ, NO_SHARE, OPEN_EXISTING = 0x80000000, 0, 3
     invalid = wintypes.HANDLE(-1).value
     checked = 0
-    for e in _scandir(path):
+    for e in _iter_dir(path):
         if checked >= limit:
             break
         try:
@@ -934,21 +1019,30 @@ def _exclusive_busy(path: str, limit: int = LOCK_PROBE_FILES) -> str | None:
     return None
 
 
+RM_BATCH = 10_000              # записей за один листинг при удалении дерева (5306)
+
+
 def rmtree_safe(path: str) -> None:
     """Удалить дерево, НЕ заходя за точки повторной обработки: junction и симлинк удаляем как ссылку
     (`os.rmdir`), а не вместе с тем, на что они указывают. `shutil.rmtree` такой гарантии не даёт."""
     if is_reparse(path):
         os.rmdir(long_path(path))
         return
-    for e in _scandir(path):
-        try:
-            is_dir = e.is_dir(follow_symlinks=False)
-        except OSError:
-            is_dir = False
-        if is_dir:
-            rmtree_safe(e.path)
-        else:
-            os.remove(long_path(e.path))
+    # пачками по RM_BATCH: каталог в 7 млн кусков не ложится в память, а удаление не идёт под открытым
+    # перечислением того же каталога (5306)
+    while True:
+        batch = _scandir(path, limit=RM_BATCH)
+        if not batch:
+            break
+        for e in batch:
+            try:
+                is_dir = e.is_dir(follow_symlinks=False)
+            except OSError:
+                is_dir = False
+            if is_dir:
+                rmtree_safe(e.path)
+            else:
+                os.remove(long_path(e.path))
     os.rmdir(long_path(path))
 
 
