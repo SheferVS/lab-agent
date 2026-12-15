@@ -71,6 +71,16 @@ LAB-2 на 1.7.1 выполняла команды без разрешения (
 исполнителе с `jobs_running: []`) держали каждую выкатку навсегда. Теперь занятость (station_load) — идущий
 листинг, дело из `jobs_running` живого исполнителя (свежий пульс или жив его процесс) и отметка, по которой
 исполнитель писал не дольше `busy_stale_min` (2 ч) назад; остальное — `stale` в GET /rlab, переключение не держит.
+
+1.14 (задача 4873; номер 1.10 у ветки занял 4872, слита задачей 6593) — «что открыто» и подъём после
+перезагрузки: `GET /opened` и блок `opened` в /health.
+Повод: 03.12 LAB-VLAD выпала из сети в 08:18 и вернулась в 13:48, и что на ней было открыто, не знал никто.
+Снимок раз в минуту делает помощник Recovery Lab из сессии пользователя (`modules/pc3000/opened.py`) — агент
+окон не видит вообще (он в сессии 0: `kernels: []` при открытых окнах) и поэтому только читает его файлы:
+`opened_now.json` (что открыто сейчас), `opened-YYYYMMDD.jsonl` (история), `restore_plan.json` (что станция
+предлагает поднять по разрешению Виктора) и `restore_state.json` (что поднялось после входа и что нет).
+Поднимает PC-3000 не агент, а заявка рук `POST /hands/restore.pc3000 {plan}` — то есть только после нажатия
+«Разрешить один раз». Пишущих ручек у `/opened` нет: это чтение.
 """
 
 import argparse
@@ -115,7 +125,7 @@ LOG_TAIL_BYTES = 256 * 1024
 MAX_LOG_LINES = 500
 _APPEND_LOCK = threading.Lock()
 
-VERSION = "1.10.3"  # 1.10.2 + индекс дисков читает каталоги потоком, предел записей на каталог (5306)
+VERSION = "1.14"  # 1.10.3 + «что открыто» и подъём после перезагрузки (задача 4873, слита задачей 6593)
 
 # ── Запуск команд с нашего сервера (1.6, #4279; разрешение — 1.8/#4570, вернулось в 1.9) ──
 # Виктор 26.11 ~16:28 на вопрос, что разрешить агенту станции LAB-2: «Любая команда». На Windows 8.1 Claude не
@@ -479,6 +489,207 @@ def _hands_health() -> dict:
         "hands_protocol": was.get("протокол"),
         "hands_secret_set": was.get("секрет-задан"),
     }
+
+
+# ── Что открыто на станции и подъём после перезагрузки (1.14, задача 4873) ──
+# Агент здесь только читатель: снимок делает помощник Recovery Lab из сессии пользователя, потому что
+# рабочего стола из служебной сессии не видно. Сервер по этим полям показывает в карточке станции «что
+# открыто сейчас» и «что было перед последней перезагрузкой», а подъём PC-3000 идёт заявкой рук с
+# разрешением Виктора — отдельной ручки «поднять» у агента нет намеренно.
+OPENED_DEFAULT_DIR = r"%ProgramData%\rlab\pc3000\opened"
+OPENED_NOW_FILE = "opened_now.json"
+OPENED_PLAN_FILE = "restore_plan.json"
+OPENED_STATE_FILE = "restore_state.json"
+OPENED_PREFIX, OPENED_SUFFIX = "opened-", ".jsonl"
+OPENED_FRESH_SEC = 180                   # снимок старше — «снимки не идут» (помощник пишет раз в минуту)
+OPENED_MAX_HISTORY = 500                 # сколько снимков истории отдаём за один запрос
+OPENED_MAX_DAYS = 31
+
+
+def opened_dir() -> Path:
+    """Папка снимков. Ту же папку вычисляет помощник (настройка `pc3000_opened_dir`)."""
+    return Path(os.path.expandvars(str(CONFIG.get("opened_dir") or OPENED_DEFAULT_DIR)))
+
+
+def _opened_json(name: str):
+    try:
+        got = json.loads((opened_dir() / name).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return got if isinstance(got, dict) else None
+
+
+def opened_history(limit: int = 50, days: int = 3) -> list[dict]:
+    """Снимки из истории, от старых к новым. Файл на сутки, строка на снимок."""
+    folder = opened_dir()
+    try:
+        names = sorted(p for p in os.listdir(folder)
+                       if p.startswith(OPENED_PREFIX) and p.endswith(OPENED_SUFFIX))
+    except OSError:
+        return []
+    rows: list[dict] = []
+    for name in names[-max(1, min(days, OPENED_MAX_DAYS)):]:
+        for rec in read_jsonl(folder / name):
+            rows.append(rec)
+    return rows[-max(1, min(limit, OPENED_MAX_HISTORY)):]
+
+
+def opened_before_reboot(current: dict | None = None, rows: list[dict] | None = None) -> dict | None:
+    """Последний снимок ПРОШЛОЙ загрузки Windows — то, что было открыто перед перезагрузкой.
+
+    Загрузка сравнивается не по часам, а по `работает-секунд` из снимка: служба времени подводит часы
+    станции, и посчитанное начало загрузки от этого ползёт (тот же расчёт, что в `opened.same_boot`).
+    """
+    rows = rows if rows is not None else opened_history(limit=OPENED_MAX_HISTORY, days=OPENED_MAX_DAYS)
+    current = current if current is not None else _opened_json(OPENED_NOW_FILE)
+    if not rows:
+        return None
+    if current is None:
+        current = rows[-1]
+    now_boot = _boot_stamp(current)
+    if now_boot is None:
+        return None
+    for snap in reversed(rows):
+        was = _boot_stamp(snap)
+        if was is not None and abs(was - now_boot) > 180:
+            return snap
+    return None
+
+
+def _boot_stamp(snap: dict) -> float | None:
+    uptime = (snap or {}).get("работает-секунд")
+    when = (snap or {}).get("время")
+    if not uptime or not when:
+        return None
+    try:
+        stamp = datetime.strptime(str(when), "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+    return stamp.timestamp() - float(uptime)
+
+
+def _opened_counts(snap: dict | None) -> dict:
+    snap = snap or {}
+    return {"pc3000": len(snap.get("pc3000") or []), "programs": len(snap.get("программы") or []),
+            "claude": len([c for c in snap.get("claude") or [] if c.get("session-id")]),
+            "de_tasks": len(snap.get("задачи-de") or [])}
+
+
+def opened_health() -> dict:
+    """Блок `opened` в /health: идут ли снимки, что открыто сейчас, ждёт ли разрешения подъём.
+
+    Как и у рук, набор полей один и тот же, даже когда снимков нет: сервер читает ответ по именам.
+    """
+    try:
+        return _opened_health()
+    except Exception as e:
+        # По /health обновлятор решает, что версия встала (`updater.install_update`): беда со снимками
+        # не повод откатывать агента — говорим про неё полем error.
+        log.warning("состояние «что открыто» не прочитано: %s", e)
+        return {"enabled": False, "dir": str(CONFIG.get("opened_dir") or OPENED_DEFAULT_DIR),
+                "at": None, "age_sec": None, "fresh": False, "boot_at": None, "uptime_sec": None,
+                "counts": _opened_counts(None), "setup_window": None, "history": None,
+                "before_reboot_at": None, "restore": None, "plan": None, "error": str(e)[:200]}
+
+
+def _opened_health() -> dict:
+    snap = _opened_json(OPENED_NOW_FILE)
+    state = _opened_json(OPENED_STATE_FILE)
+    plan = _opened_json(OPENED_PLAN_FILE)
+    age = _age_sec((snap or {}).get("время")) if snap else None
+    before = opened_before_reboot(snap)
+    return {
+        "enabled": snap is not None,
+        "dir": str(opened_dir()),
+        "at": (snap or {}).get("время"),
+        "age_sec": age,
+        # снимки идут только пока в сессии пользователя работает помощник: вошли в Windows — идут
+        "fresh": age is not None and age <= OPENED_FRESH_SEC,
+        "boot_at": (snap or {}).get("загрузка"),
+        "uptime_sec": (snap or {}).get("работает-секунд"),
+        "counts": _opened_counts(snap),
+        # окно Windows «Вы почти закончили настройку ПК» закрывает рабочий стол: пока оно висит,
+        # поднимать нечего, и человеку надо сказать это сразу, а не «ничего не поднялось»
+        "setup_window": ((snap or {}).get("окно-настройки-windows") or {}).get("заголовок"),
+        "history": _opened_history_size(),
+        "before_reboot_at": (before or {}).get("время"),
+        "restore": None if not state else {
+            "at": state.get("время"), "verdict": state.get("вердикт"), "note": state.get("примечание"),
+            "restored": len([d for d in state.get("поднято-самим") or []
+                             if d.get("вердикт") == "поднято"]),
+            "failed": len([d for d in state.get("поднято-самим") or []
+                           if d.get("вердикт") == "не-вышло"]),
+            "pc3000_verdict": state.get("вердикт-pc3000"), "plan_done": state.get("план-выполнен")},
+        # что станция предлагает поднять по разрешению Виктора: сервер делает из этого одну карточку
+        "plan": None if not plan else {
+            "id": plan.get("id"), "at": plan.get("создан"), "was_at": plan.get("снимок-время"),
+            "steps": len(plan.get("по-разрешению") or []), "cannot": len(plan.get("нечем") or []),
+            "used_at": plan.get("расходован")},
+    }
+
+
+def _opened_short(snap: dict | None) -> dict | None:
+    """Снимок без командных строк: порт, задача, программа с открытым файлом, сессии Claude.
+
+    Командные строки нужны только самой станции для подъёма, а в пульсе они раздували бы ответ и
+    тащили бы на сервер содержимое чужих команд. Полный снимок отдаётся по `full=1`.
+    """
+    if not snap:
+        return None
+    return {
+        "время": snap.get("время"), "хост": snap.get("хост"),
+        "загрузка": snap.get("загрузка"), "работает-секунд": snap.get("работает-секунд"),
+        "окно-настройки-windows": (snap.get("окно-настройки-windows") or {}).get("заголовок"),
+        "pc3000": [{k: row.get(k) for k in ("порт", "номер-порта", "вид", "задача", "подпись",
+                                            "отвечает", "pid")}
+                   for row in snap.get("pc3000") or []],
+        "задачи-de": [{k: row.get(k) for k in ("путь", "из", "порт", "открыта-без-закрытия",
+                                               "журнал-изменён")}
+                      for row in snap.get("задачи-de") or []],
+        "программы": [{k: row.get(k) for k in ("имя", "заголовок", "файл", "pid")}
+                      for row in snap.get("программы") or []],
+        "claude": [{k: row.get(k) for k in ("session-id", "вид", "папка", "remote-control", "pid",
+                                            "процессов")}
+                   for row in snap.get("claude") or []],
+    }
+
+
+def _opened_restore_short(state: dict | None) -> dict | None:
+    """Итог подъёма без командных строк: что поднялось, что нет и почему."""
+    if not state:
+        return None
+    out = {k: v for k, v in state.items() if k not in ("поднято-самим", "план")}
+    out["поднято-самим"] = [{k: row.get(k) for k in ("вид", "что", "вердикт", "почему", "pid",
+                                                     "session-id", "папка", "файл")}
+                            for row in state.get("поднято-самим") or []]
+    out["план"] = _opened_plan_short(state.get("план"))
+    return out
+
+
+def _opened_plan_short(plan: dict | None) -> dict | None:
+    """План подъёма для сервера: шаги PC-3000 и «нечем поднять» — без команд того, что станция
+    поднимает сама (их сервер не нажимает, а командные строки чужих программ ему не нужны)."""
+    if not plan:
+        return None
+    out = {k: v for k, v in plan.items() if k != "сами"}
+    out["сами"] = len(plan.get("сами") or []) if isinstance(plan.get("сами"), list) else plan.get("сами")
+    return out
+
+
+def _opened_history_size() -> dict:
+    folder = opened_dir()
+    try:
+        names = [p for p in os.listdir(folder)
+                 if p.startswith(OPENED_PREFIX) and p.endswith(OPENED_SUFFIX)]
+    except OSError:
+        return {"days": 0, "bytes": 0}
+    total = 0
+    for name in names:
+        try:
+            total += (folder / name).stat().st_size
+        except OSError:
+            continue
+    return {"days": len(names), "bytes": total}
 
 
 def _decode_out(b: bytes) -> str:
@@ -1279,6 +1490,8 @@ class Handler(BaseHTTPRequestHandler):
                             # кем работает агент и что он сам донастроил в agent.ini (задача 4872):
                             # по этому видно, хватает ли ему прав вместо человека на станции
                             "who": station_who(), "ready": CONFIG.get("_ready") or {},
+                            # что открыто сейчас и что было перед последней перезагрузкой (задача 4873)
+                            "opened": opened_health(),
                             "listings": LISTINGS is not None, "pc3000": pc3000mon is not None,
                             # какая версия Recovery Lab стоит на станции (задача 4688)
                             "rlab": None if RLAB is None else
@@ -1300,6 +1513,9 @@ class Handler(BaseHTTPRequestHandler):
 
             elif route.startswith("/hands/"):
                 self._get_hands(route)
+
+            elif route == "/opened":
+                self._get_opened(q)
 
             elif route == "/listings":
                 if LISTINGS is None:
@@ -1609,6 +1825,41 @@ class Handler(BaseHTTPRequestHandler):
                         "queue": hands.get("queue")}, 404)
             return
         self._json(answer)
+
+    def _get_opened(self, q: dict):
+        """`GET /opened?history=N&days=N&full=1` — что открыто на станции (1.14, задача 4873).
+
+        Отдаёт четыре вещи: снимок «сейчас», снимок «перед последней перезагрузкой», состояние подъёма
+        и план, который ждёт разрешения Виктора. `history=N` добавляет N последних снимков — сервер
+        держит у себя историю, чтобы ответить «что было открыто» и после того, как станция её прорежет.
+        `full=1` отдаёт снимки целиком (с командными строками); без него — только счёт и состав,
+        чтобы ответ не раздувался на каждом опросе пульса.
+        """
+        snap = _opened_json(OPENED_NOW_FILE)
+        if snap is None and not opened_dir().is_dir():
+            self._json({"error": "снимков «что открыто» на станции нет: помощник Recovery Lab "
+                                 "(opened record) ни разу не отработал", "dir": str(opened_dir()),
+                        "health": opened_health()}, 404)
+            return
+        try:
+            limit = max(0, min(OPENED_MAX_HISTORY, int((q.get("history") or ["0"])[0])))
+            days = max(1, min(OPENED_MAX_DAYS, int((q.get("days") or ["3"])[0])))
+        except ValueError:
+            self._json({"error": "history и days — числа"}, 400)
+            return
+        full = (q.get("full") or [""])[0] in ("1", "true", "yes")
+        rows = opened_history(limit=limit, days=days) if limit else []
+        before = opened_before_reboot(snap)
+        restore, plan = _opened_json(OPENED_STATE_FILE), _opened_json(OPENED_PLAN_FILE)
+        self._json({"ok": True, "name": CONFIG.get("name", ""), "agent_version": VERSION,
+                    "health": opened_health(),
+                    "now": snap if full else _opened_short(snap),
+                    "before_reboot": before if full else _opened_short(before),
+                    # В состоянии подъёма и в плане лежат командные строки поднятых программ: они
+                    # нужны самой станции, а в пульс уходить не должны (как и в снимке).
+                    "restore": restore if full else _opened_restore_short(restore),
+                    "plan": plan if full else _opened_plan_short(plan),
+                    "history": rows if full else [_opened_short(r) for r in rows]})
 
     # ── версии Recovery Lab на станции (1.7, задача 4688) ──
 
