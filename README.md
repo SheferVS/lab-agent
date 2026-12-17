@@ -124,7 +124,7 @@ openssl x509 -in station.crt -noout -fingerprint -sha256
 
 | Путь | Параметры | Ответ |
 |---|---|---|
-| `/health` | — | `{ok, name, version, commit, roots: [{path, exists}], jobs, exec, exec_approval, hands: {…}, rlab: {…}}` — `commit` из файла `REVISION` (пишет обновлятор); `exec_approval` = станция проверяет разрешение владельца, `hands` = есть ли «руки» (см. ниже) |
+| `/health` | — | `{ok, name, version, commit, roots: [{path, exists}], jobs, exec, exec_approval, exec_result, exec_async, exec_max_timeout, tcp_keepalive, hands: {…}, rlab: {…}}` — `commit` из файла `REVISION` (пишет обновлятор); `exec_approval` = станция проверяет разрешение владельца, `hands` = есть ли «руки» (см. ниже) |
 | `/station` | `lines=50` (до 500) | `{agent_version, now, runner, volumes: [{letter, type, label, fs, total, free}], logs: [{name, size, mtime, tail}]}` — пульс исполнителя из `jobs_dir/_runner.json` (мёртв, если `at` старше трёх `poll_seconds`), тома, хвосты `*.log` из папки `logfile` |
 | `/order-dir` | `num=45685` | `{found, path}` — свежая папка заказа внутри корней |
 | `/tree` | `path=H:\45685` | `{base, files: [{path, rel, size, mtime}], count, bytes, truncated}` |
@@ -158,6 +158,19 @@ cwd?, timeout?, approval}` → `{ok, exit_code, stdout, stderr, ms, timed_out, t
 полю сервер видит, что проверка на станции есть. **Почему это сказано отдельно:** код проверки был написан в прежнем
 репозитории агента (1.8, `SaaS SC\tools\lab_agent`) и при переносе станции в этот репозиторий не попал — станции на
 1.7.1 исполняли команды сервера без разрешения вовсе (проба 02.12.2026 ~17:50: `/health` LAB-2 без `exec_approval`).
+
+**Итог команды по номеру и долгие команды (1.17, #6943).** Итог каждой `/exec` (сначала `running`, потом итог) лежит
+файлом `exec_results/<номер разрешения>.json` рядом с `agent.ini` (14 дней, не больше 2000 файлов) и отдаётся
+`GET /exec/<номер>` → `{state: running|done|failed|lost|unreadable, exit_code, stdout, stderr, ms, timed_out,
+truncated, started, finished, request_id, by, mode}`; `lost` — агент перезапускался посреди команды. Итога нет —
+**404** `{state, nonce_used}`: `not_received` — номер станция не принимала (команда не выполнялась), `unknown` —
+принимала, итога нет (агент до 1.17). `POST /exec {…, "async": true}` отвечает **202** `{nonce, state: "running"}`
+сразу, команда идёт в своём потоке до 12 ч; без `async` — как раньше (ответ после команды, до 3600 с, плюс `nonce`).
+На каждом соединении — TCP keepalive (60 с тишины, дальше раз в 10 с). Зачем: 17.12.2026 заявка №129 (выгрузка
+К46768, 24 мин) кончилась на станции, а ответ до сервера не дошёл — сервер записал «могла успеть выполниться»,
+хотя всё было сделано. №140 (15 мин) показала где: агент отправил ответ 200, а сервер не получил ни байта — ответ,
+который станция шлёт первой после долгой тишины, пропадает на роутере офиса; keepalive держит соединение живым. `/health`: `exec_result`, `exec_async`,
+`exec_max_timeout: {sync, async}`, `tcp_keepalive`.
 
 **Руки станции (1.9, задача 4820)** — действия в окнах PC-3000 и Data Extractor. Агент работает в служебной сессии
 Windows и окнам комплекса послать ничего не может (сессия 0 + защита UIPI: ядра PC-3000 идут от администратора),

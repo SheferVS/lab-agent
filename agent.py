@@ -93,6 +93,16 @@ who.session = 0), а `EnumWindows` видит только окна своего
 видит процессы ядер (SYSTEM видит `PCKernelPortable3.exe -A:N` и из сессии 0), `/pc3000` отдаёт `procs[]`: какие ядра на
 каких портах, без задач. Через `kernels()` это же получают `/disks` (поле `pc3000` у открытой задачи) и запрет
 листинга по открытой задаче, которые в сессии 0 тоже ничего не видели.
+
+1.17 (задача 6943; 1.16 — ветка 6028) — итог команды сервера не теряется. 17.12.2026 заявка №129 (выгрузка К46768,
+24 мин) кончилась на станции, а сервер час ждал ответ на том же соединении и записал «могла успеть выполниться»;
+за всё время ни одна команда дольше ~200 с ответа не вернула. Причину показала №140 (15 мин): агент в 12:30:21
+записал итог и ответ 200, сервер до 12:30:48 не получил ни байта — ответ, который станция шлёт первой после долгой
+тишины, теряется на роутере офиса (агент видит сервер с его адреса), а входящий запрос после 27 мин тишины
+проходит (проба 17.12). Keepalive агента держит соединение живым; итог по номеру — запасной путь. Теперь итог каждой `/exec` лежит файлом `exec_results/<номер разрешения>.json` и отдаётся `GET /exec/<номер>`;
+`POST /exec {…, "async": true}` отвечает сразу (202), команда идёт до EXEC_ASYNC_MAX_TIMEOUT, а не до часа; на
+каждом соединении — TCP keepalive. `/health` говорит об этом полями `exec_result`, `exec_async`,
+`exec_max_timeout`, `tcp_keepalive`. Разрешение, подпись и одноразовый номер — те же, что у `/exec` с 1.8.
 """
 
 import argparse
@@ -137,7 +147,7 @@ LOG_TAIL_BYTES = 256 * 1024
 MAX_LOG_LINES = 500
 _APPEND_LOCK = threading.Lock()
 
-VERSION = "1.15"  # 1.14 («что открыто» и подъём — 4873/6593) + /pc3000 из снимка помощника (5044, ветка 1.12 перенесена поверх 1.14)
+VERSION = "1.17"  # 1.15 + итог /exec по номеру, команда без ожидания ответа, keepalive (6943); 1.16 — ветка 6028
 
 # ── Запуск команд с нашего сервера (1.6, #4279; разрешение — 1.8/#4570, вернулось в 1.9) ──
 # Виктор 26.11 ~16:28 на вопрос, что разрешить агенту станции LAB-2: «Любая команда». На Windows 8.1 Claude не
@@ -165,6 +175,138 @@ EXEC_USED_KEEP = 2000
 EXEC_NONCE_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
 EXEC_SIGNED_FIELDS = ("nonce", "fingerprint", "issued_at", "by", "request_id")
 _EXEC_USED_LOCK = threading.Lock()
+
+# ── Итог команды по номеру разрешения и долгие команды без часового обрыва (1.17, #6943) ──
+# 17.12.2026 заявка №129 (extract.py К46768, 24 мин) кончилась на станции в 10:49, а сервер ждал ответ на том же
+# соединении до 11:25 и записал «failed — команда могла успеть выполниться»: ответ не дошёл. За всё время ни
+# одна команда дольше ~200 с ответа не вернула (№88 — 50 мин, №129 — 24 мин), все короткие пришли. №140 (15 мин)
+# показала, где теряется: агент отправил ответ 200 в 12:30:21, сервер не получил ни байта до 12:30:48 — ответ,
+# который станция шлёт первой после долгой тишины, пропадает на роутере офиса (входящий запрос после 27 мин тишины
+# в пробе проходит: роутер забывает соединение, а ответ станции ему уже не сопоставить). Виктор 17.12 11:38: «…чтобы она не обрывалась на часовом лимите. Такие технические
+# сбои решайте сами». Поэтому:
+#   • итог каждой команды ложится файлом `exec_results/<номер>.json` рядом с agent.ini, а `GET /exec/<номер>`
+#     отдаёт его — итог берётся по факту станции, а не по таймеру сервера, даже если ответ потерялся;
+#   • `POST /exec {…, "async": true}` отвечает сразу (202, номер), команда идёт в своём потоке — соединение не
+#     висит, и предел у такой команды — EXEC_ASYNC_MAX_TIMEOUT, а не час;
+#   • на каждом принятом соединении — TCP keepalive раз в минуту тишины: роутер видит соединение живым и не
+#     забывает его, а если оно всё же оборвётся — обе стороны узнают за минуту, а не через час.
+EXEC_RESULTS_DIR = "exec_results"
+EXEC_RESULTS_KEEP_SEC = 14 * 86400        # сколько хранить итоги команд (журнал агента — 30 дней, это — 14)
+EXEC_RESULTS_KEEP = 2000                  # и не больше стольких файлов: как EXEC_USED_KEEP
+EXEC_ASYNC_MAX_TIMEOUT = 12 * 3600        # сек; предел команды, на ответ которой сервер не ждёт
+TCP_KEEPALIVE_IDLE_MS = 60_000            # первая проба после минуты тишины, дальше — раз в 10 с
+TCP_KEEPALIVE_INTERVAL_MS = 10_000
+_EXEC_RESULTS_LOCK = threading.Lock()
+
+
+def tcp_keepalive(sock, idle_ms: int = TCP_KEEPALIVE_IDLE_MS, interval_ms: int = TCP_KEEPALIVE_INTERVAL_MS) -> bool:
+    """Включить TCP keepalive на принятом соединении. False — ОС не дала (ответ уйдёт и так, просто без проб)."""
+    import socket
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        if hasattr(socket, "SIO_KEEPALIVE_VALS"):                 # Windows: включить, тишина, интервал — в мс
+            sock.ioctl(socket.SIO_KEEPALIVE_VALS, (1, int(idle_ms), int(interval_ms)))
+        elif hasattr(socket, "TCP_KEEPIDLE"):                      # не Windows — тесты и разработка
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE, max(1, int(idle_ms) // 1000))
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, max(1, int(interval_ms) // 1000))
+        return True
+    except Exception as e:     # зовётся на каждом соединении: что бы ни случилось, запрос обслуживается дальше
+        log.debug("keepalive не включён: %s", e)
+        return False
+
+
+def _exec_results_dir() -> Path:
+    return Path(CONFIG.get("_config_path") or "agent.ini").resolve().with_name(EXEC_RESULTS_DIR)
+
+
+def exec_result_path(nonce: str) -> Path | None:
+    """Файл итога по номеру разрешения. None — номер не того вида (в путь его не подставляем)."""
+    if not EXEC_NONCE_RE.match(str(nonce or "")):
+        return None
+    return _exec_results_dir() / f"{nonce}.json"
+
+
+def _utc_iso(ts: float | None = None) -> str:
+    return datetime.fromtimestamp(ts if ts is not None else time.time(), timezone.utc).isoformat(timespec="seconds")
+
+
+def exec_result_write(nonce: str, rec: dict) -> None:
+    """Записать итог атомарно (замена файла): читатель видит либо прежний итог, либо новый — не половину."""
+    path = exec_result_path(nonce)
+    if path is None:
+        return
+    with _EXEC_RESULTS_LOCK:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(json.dumps(rec, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, path)
+
+
+def exec_results_prune(now: float | None = None) -> int:
+    """Убрать старые итоги: старше EXEC_RESULTS_KEEP_SEC и сверх EXEC_RESULTS_KEEP. → сколько убрано."""
+    folder = _exec_results_dir()
+    if not folder.is_dir():
+        return 0
+    now = now if now is not None else time.time()
+    files = []
+    for p in folder.glob("*.json"):
+        try:
+            files.append((p.stat().st_mtime, p))
+        except OSError:
+            continue
+    files.sort(reverse=True)
+    gone = 0
+    for i, (mtime, p) in enumerate(files):
+        if i >= EXEC_RESULTS_KEEP or now - mtime > EXEC_RESULTS_KEEP_SEC:
+            try:
+                p.unlink()
+                gone += 1
+            except OSError:
+                pass
+    return gone
+
+
+def exec_result_read(nonce: str) -> dict | None:
+    """Итог по номеру или None, если файла нет. Итог «идёт» от прошлого процесса агента — «lost»: поток, который
+    ждал команду, умер вместе с агентом (обновление, перезапуск), и итога уже не будет."""
+    path = exec_result_path(nonce)
+    if path is None:
+        return None
+    try:
+        rec = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as e:
+        return {"nonce": nonce, "state": "unreadable", "error": f"итог не прочитан: {e}"[:300]}
+    if rec.get("state") == "running" and rec.get("agent_pid") != os.getpid():
+        rec = dict(rec, state="lost",
+                   error="агент перезапускался, пока шла команда: её итог не записан (процесс команды мог "
+                         "доработать сам — смотреть по её следам на диске)")
+    return rec
+
+
+def exec_run_recorded(appr: dict, cmd: str, shell: str, cwd: str | None, timeout: int, mode: str) -> dict:
+    """Выполнить команду и записать итог в `exec_results/<номер>.json` (сначала «идёт», потом итог).
+    → запись итога; поля `run_command` в ней те же, что раньше уходили в ответ /exec."""
+    nonce = str(appr.get("nonce") or "")
+    base = {"nonce": nonce, "request_id": appr.get("request_id"), "by": appr.get("by"),
+            "fingerprint": appr.get("fingerprint"), "shell": shell, "cwd": cwd, "timeout": timeout, "mode": mode,
+            "agent_pid": os.getpid(), "agent_version": VERSION, "started": _utc_iso(), "state": "running"}
+    try:
+        exec_result_write(nonce, base)
+    except OSError as e:                   # журнал итогов — помощь, а не условие: команда идёт и без него
+        log.warning("итог команды %s не записан на старте: %s", nonce, e)
+    try:
+        res = run_command(cmd, shell=shell, cwd=cwd, timeout=timeout)
+        rec = {**base, **res, "state": "done", "finished": _utc_iso()}
+    except Exception as e:
+        rec = {**base, "state": "failed", "error": f"{type(e).__name__}: {e}"[:400], "finished": _utc_iso()}
+    try:
+        exec_result_write(nonce, rec)
+        exec_results_prune()
+    except OSError as e:
+        log.warning("итог команды %s не записан: %s", nonce, e)
+    return rec
 
 
 def exec_enabled() -> bool:
@@ -1439,6 +1581,12 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         log.info("%s %s", self.address_string(), fmt % args)
 
+    def setup(self):
+        super().setup()
+        # 1.17 (#6943): ответ на долгий запрос уходит в соединение, которое молчало минутами; роутер офиса такое
+        # забывает, и ответ пропадает (№88, №129, №140). Пробы раз в минуту держат соединение живым.
+        tcp_keepalive(self.connection)
+
     # ── проверки ──
 
     def _client_allowed(self) -> bool:
@@ -1498,6 +1646,12 @@ class Handler(BaseHTTPRequestHandler):
                             # станция проверяет разрешение сервера у /exec: по этому полю сервер понимает,
                             # что кнопка Виктора действует (`lab_exec_gate._agent_requires_approval`)
                             "exec_approval": True,
+                            # 1.17 (#6943): итог команды по номеру (`GET /exec/<номер>`), команда без ожидания
+                            # ответа (`async`) и её предел; keepalive на соединениях
+                            "exec_result": True, "exec_async": True,
+                            "exec_max_timeout": {"sync": EXEC_MAX_TIMEOUT, "async": EXEC_ASYNC_MAX_TIMEOUT},
+                            "tcp_keepalive": {"idle_ms": TCP_KEEPALIVE_IDLE_MS,
+                                              "interval_ms": TCP_KEEPALIVE_INTERVAL_MS},
                             # есть ли «руки» на станции: помощник PC-3000 в сессии пользователя (задача 4820)
                             "hands": hands_health(),
                             # кем работает агент и что он сам донастроил в agent.ini (задача 4872):
@@ -1635,6 +1789,9 @@ class Handler(BaseHTTPRequestHandler):
             elif route.startswith("/jobs/"):
                 self._get_job(route, q)
 
+            elif route.startswith("/exec/"):
+                self._get_exec_result(route)
+
             elif route == "/screenshot":
                 # без name — свежий кадр помощника из сессии пользователя; с name — кадр из ленты
                 self._send_screen((q.get("name") or [""])[0])
@@ -1745,20 +1902,56 @@ class Handler(BaseHTTPRequestHandler):
         if cwd and not Path(cwd).is_dir():
             self._json({"error": f"нет папки {cwd}"}, 400)
             return
+        detached = body.get("async") is True
+        limit = EXEC_ASYNC_MAX_TIMEOUT if detached else EXEC_MAX_TIMEOUT
         try:
-            timeout = max(1, min(EXEC_MAX_TIMEOUT, int(body.get("timeout") or EXEC_DEFAULT_TIMEOUT)))
+            timeout = max(1, min(limit, int(body.get("timeout") or EXEC_DEFAULT_TIMEOUT)))
         except (TypeError, ValueError):
             self._json({"error": "timeout — число секунд"}, 400)
             return
         # Номер расходуется ДО запуска: повтор того же разрешения не выполнит команду второй раз, даже если
         # первая упала или связь оборвалась на ответе.
-        if not exec_use_nonce(str(appr.get("nonce"))):
+        nonce = str(appr.get("nonce"))
+        if not exec_use_nonce(nonce):
             log.warning("отказ /exec: разрешение %s уже использовано", appr.get("nonce"))
             self._json({"error": "нет разрешения сервера: разрешение уже использовано", "need_approval": True}, 403)
             return
-        log.info("разрешение %s принято (разрешил: %s, заявка %s)", appr.get("nonce"),
-                 appr.get("by") or "?", appr.get("request_id") or "—")
-        self._json({"ok": True, **run_command(cmd, shell=shell, cwd=cwd, timeout=timeout)})
+        log.info("разрешение %s принято (разрешил: %s, заявка %s%s)", nonce, appr.get("by") or "?",
+                 appr.get("request_id") or "—", ", без ожидания ответа" if detached else "")
+        if detached:
+            # 1.17 (#6943): ответ сразу, итог — `GET /exec/<номер>`. Соединение не висит на время команды.
+            threading.Thread(target=exec_run_recorded, args=(appr, cmd, shell, cwd, timeout, "async"),
+                             name=f"exec-{nonce[:12]}", daemon=True).start()
+            self._json({"ok": True, "async": True, "nonce": nonce, "state": "running", "timeout": timeout,
+                        "result": f"/exec/{nonce}"}, 202)
+            return
+        rec = exec_run_recorded(appr, cmd, shell, cwd, timeout, "sync")
+        if rec.get("state") == "failed":
+            # Как раньше: не запустилась — 500 с текстом (итог с той же ошибкой лежит и в журнале).
+            self._json({"error": rec.get("error") or "команда не запустилась", "nonce": nonce}, 500)
+            return
+        self._json({"ok": True, "nonce": nonce,
+                    **{k: rec.get(k) for k in ("exit_code", "stdout", "stderr", "ms", "timed_out", "truncated")}})
+
+    def _get_exec_result(self, route: str):
+        """`GET /exec/<номер>` (1.17, #6943) — итог команды по номеру разрешения: `state` running | done | failed |
+        lost (агент перезапускался посреди команды) | unreadable, поля вывода — как в ответе `POST /exec`.
+        Итога нет — 404 с `nonce_used`: принимала ли станция этот номер вообще (true — команда была принята, но
+        итог не записан: агент до 1.17 или журнал потерян; false — до станции не дошла, не выполнялась)."""
+        if not exec_enabled():
+            self._json({"error": "not found"}, 404)
+            return
+        nonce = route[len("/exec/"):]
+        if exec_result_path(nonce) is None:
+            self._json({"error": "номер разрешения не того вида"}, 400)
+            return
+        rec = exec_result_read(nonce)
+        if rec is None:
+            used = exec_nonce_used(nonce)
+            self._json({"error": "итога команды по этому номеру нет", "nonce": nonce, "nonce_used": used,
+                        "state": "unknown" if used else "not_received"}, 404)
+            return
+        self._json(rec)
 
     # ── руки станции (1.9, задача 4820) ──
 

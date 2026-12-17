@@ -52,9 +52,8 @@ class ExecTest(unittest.TestCase):
         self.assertLess(time.monotonic() - t0, 20)
 
 
-@unittest.skipUnless(sys.platform == "win32", "команды станции — Windows")
-class ExecApprovalTest(unittest.TestCase):
-    """#4570: без разрешения сервера команда не запускается. Разрешение одноразовое и привязано к тексту."""
+class ExecServerCase(unittest.TestCase):
+    """Агент на свободном порту с exec = on — общий для проверок разрешения (#4570) и итога по номеру (#6943)."""
 
     def setUp(self):
         self.tmp = TemporaryDirectory()
@@ -92,6 +91,11 @@ class ExecApprovalTest(unittest.TestCase):
     def cmd(self):
         return f'echo ran>> "{self.mark}"'
 
+
+@unittest.skipUnless(sys.platform == "win32", "команды станции — Windows")
+class ExecApprovalTest(ExecServerCase):
+    """#4570: без разрешения сервера команда не запускается. Разрешение одноразовое и привязано к тексту."""
+
     def test_without_approval_403_and_nothing_ran(self):
         code, body = self.post({"cmd": self.cmd, "shell": "cmd", "timeout": 20})
         self.assertEqual(code, 403, body)
@@ -114,6 +118,136 @@ class ExecApprovalTest(unittest.TestCase):
         self.assertEqual(code, 403, body)
         self.assertIn("другую команду", body["error"])
         self.assertEqual(self.ran(), 0)
+
+
+@unittest.skipUnless(sys.platform == "win32", "команды станции — Windows")
+class ExecResultTest(ExecServerCase):
+    """1.17 (#6943): итог команды по номеру разрешения — по факту станции, а не по ответу на соединении (№129:
+    команда кончилась за 24 мин, ответ не дошёл, сервер записал «могла успеть выполниться»)."""
+
+    def get(self, path):
+        req = urllib.request.Request(self.base + path)
+        req.add_header("Authorization", f"Bearer {TOKEN}")
+        try:
+            with urllib.request.urlopen(req, timeout=30) as r:
+                return r.status, json.loads(r.read())
+        except urllib.error.HTTPError as e:
+            return e.code, json.loads(e.read())
+
+    def wait_done(self, nonce, limit=30.0):
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < limit:
+            code, rec = self.get(f"/exec/{nonce}")
+            if code == 200 and rec.get("state") != "running":
+                return rec
+            time.sleep(0.3)
+        self.fail(f"итог {nonce} не пришёл за {limit} с")
+
+    def test_sync_result_is_kept_by_nonce(self):
+        cmd = f'echo ran>> "{self.mark}"& echo готово& exit /b 4'
+        appr = server_approval(cmd, "cmd", None, by="Виктор (TG)", request_id=129)
+        code, body = self.post({"cmd": cmd, "shell": "cmd", "timeout": 20, "approval": appr})
+        self.assertEqual(code, 200, body)
+        self.assertEqual(body["exit_code"], 4)
+        self.assertEqual(body["nonce"], appr["nonce"])
+        # Ответ мог потеряться по дороге — тот же итог лежит на станции и отдаётся по номеру.
+        code, rec = self.get(f"/exec/{appr['nonce']}")
+        self.assertEqual(code, 200, rec)
+        self.assertEqual(rec["state"], "done")
+        self.assertEqual(rec["exit_code"], 4)
+        self.assertIn("готово", rec["stdout"])
+        self.assertEqual(rec["request_id"], "129")
+        self.assertEqual(rec["mode"], "sync")
+        self.assertTrue(rec["started"] and rec["finished"])
+
+    def test_async_answers_at_once_and_runs_once(self):
+        cmd = f'ping -n 4 127.0.0.1 >nul& echo ran>> "{self.mark}"& echo конец'
+        appr = server_approval(cmd, "cmd", None, by="Виктор (TG)", request_id=7)
+        t0 = time.monotonic()
+        code, body = self.post({"cmd": cmd, "shell": "cmd", "timeout": 60, "approval": appr, "async": True})
+        took = time.monotonic() - t0
+        self.assertEqual(code, 202, body)
+        self.assertLess(took, 2.5, "ответ «принято» ждал конца команды — соединение опять висит")
+        self.assertEqual((body["state"], body["nonce"]), ("running", appr["nonce"]))
+        code, rec = self.get(f"/exec/{appr['nonce']}")
+        self.assertEqual((code, rec["state"]), (200, "running"), rec)
+        self.assertEqual(self.ran(), 0)
+        rec = self.wait_done(appr["nonce"])
+        self.assertEqual(rec["state"], "done", rec)
+        self.assertEqual(rec["exit_code"], 0)
+        self.assertIn("конец", rec["stdout"])
+        self.assertEqual(rec["mode"], "async")
+        self.assertEqual(self.ran(), 1)
+        # Тот же номер второй раз — отказ, как у обычной команды.
+        code, body = self.post({"cmd": cmd, "shell": "cmd", "timeout": 60, "approval": appr, "async": True})
+        self.assertEqual(code, 403, body)
+        time.sleep(4)
+        self.assertEqual(self.ran(), 1, "повтор того же разрешения выполнил команду второй раз")
+
+    def test_async_limit_is_not_an_hour(self):
+        cmd = "exit /b 0"
+        appr = server_approval(cmd, "cmd", None, by="Виктор (TG)", request_id=8)
+        code, body = self.post({"cmd": cmd, "shell": "cmd", "timeout": 10 ** 6, "approval": appr, "async": True})
+        self.assertEqual(code, 202, body)
+        self.assertEqual(body["timeout"], agent.EXEC_ASYNC_MAX_TIMEOUT)
+        self.assertGreater(agent.EXEC_ASYNC_MAX_TIMEOUT, agent.EXEC_MAX_TIMEOUT)
+        self.wait_done(appr["nonce"])
+        appr2 = server_approval(cmd, "cmd", None, by="Виктор (TG)", request_id=9)
+        code, body = self.post({"cmd": cmd, "shell": "cmd", "timeout": 10 ** 6, "approval": appr2})
+        self.assertEqual(code, 200, body)
+        self.assertEqual(self.get(f"/exec/{appr2['nonce']}")[1]["timeout"], agent.EXEC_MAX_TIMEOUT)
+
+    def test_unknown_nonce_says_whether_station_took_it(self):
+        code, body = self.get("/exec/neverseen123")
+        self.assertEqual(code, 404, body)
+        self.assertEqual((body["state"], body["nonce_used"]), ("not_received", False))
+        # Номер принят (агент до 1.17 итог не писал), а итога нет — «неизвестно», не «не выполнялась».
+        self.assertTrue(agent.exec_use_nonce("acceptedbefore117"))
+        code, body = self.get("/exec/acceptedbefore117")
+        self.assertEqual(code, 404, body)
+        self.assertEqual((body["state"], body["nonce_used"]), ("unknown", True))
+
+    def test_bad_nonce_400(self):
+        self.assertEqual(self.get("/exec/x")[0], 400)
+        self.assertEqual(self.get("/exec/..%5Cagent")[0], 400)
+
+    def test_running_from_previous_agent_is_lost(self):
+        import os
+        agent.exec_result_write("oldagentnonce1", {"nonce": "oldagentnonce1", "state": "running",
+                                                   "agent_pid": os.getpid() + 100000})
+        code, rec = self.get("/exec/oldagentnonce1")
+        self.assertEqual(code, 200, rec)
+        self.assertEqual(rec["state"], "lost")
+        self.assertIn("перезапускался", rec["error"])
+
+    def test_exec_off_hides_results(self):
+        agent.exec_result_write("hiddennonce12", {"nonce": "hiddennonce12", "state": "done"})
+        agent.CONFIG["exec"] = "off"
+        self.assertEqual(self.get("/exec/hiddennonce12")[0], 404)
+
+    def test_prune_keeps_fresh(self):
+        import os
+        agent.exec_result_write("freshnonce123", {"state": "done"})
+        agent.exec_result_write("stalenonce123", {"state": "done"})
+        old = time.time() - agent.EXEC_RESULTS_KEEP_SEC - 60
+        os.utime(agent.exec_result_path("stalenonce123"), (old, old))
+        self.assertEqual(agent.exec_results_prune(), 1)
+        self.assertTrue(agent.exec_result_path("freshnonce123").exists())
+        self.assertFalse(agent.exec_result_path("stalenonce123").exists())
+
+
+class KeepaliveTest(unittest.TestCase):
+    def test_keepalive_on_socket(self):
+        import socket
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            self.assertTrue(agent.tcp_keepalive(s))
+            self.assertEqual(s.getsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE), 1)
+        finally:
+            s.close()
+
+    def test_bad_socket_does_not_raise(self):
+        self.assertFalse(agent.tcp_keepalive(object()))
 
 
 if __name__ == "__main__":
