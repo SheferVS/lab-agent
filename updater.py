@@ -40,6 +40,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+#: Консольная команда без окна: обновлятор идёт из-под pythonw, без флага schtasks мигал окном (7642).
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 #: Что обновлятор вообще может положить в папку агента. Всё остальное в архиве игнорируется, и больше ничего
 #: в папке он не трогает (на LAB-VLAD в ней же живут runner.py, lab_jobs.py, de_watch.py, свой README):
 #: свои файлы + REVISION, updater_state.json, updater.log, releases/prev.
@@ -126,9 +128,10 @@ def rollback(prev: Path) -> None:
 def restart(task: str) -> None:
     if not task:
         return
-    subprocess.run(["schtasks", "/End", "/TN", task], capture_output=True)
+    subprocess.run(["schtasks", "/End", "/TN", task], capture_output=True, creationflags=NO_WINDOW)
     time.sleep(2)
-    r = subprocess.run(["schtasks", "/Run", "/TN", task], capture_output=True, text=True)
+    r = subprocess.run(["schtasks", "/Run", "/TN", task], capture_output=True, text=True,
+                       creationflags=NO_WINDOW)
     if r.returncode != 0:
         raise RuntimeError(f"schtasks /Run {task}: {(r.stdout or r.stderr).strip()[:200]}")
 

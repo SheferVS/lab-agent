@@ -147,7 +147,8 @@ class Listings:
             p = self.procs.get(bid)
             if not p:
                 return False
-            subprocess.run(["taskkill", "/PID", str(p.pid), "/T", "/F"], capture_output=True)
+            subprocess.run(["taskkill", "/PID", str(p.pid), "/T", "/F"], capture_output=True,
+                           creationflags=NO_WINDOW)
             self.procs.pop(bid, None)
         d = self._dir(bid)
         if d:

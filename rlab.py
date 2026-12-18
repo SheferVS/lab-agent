@@ -79,6 +79,31 @@ def console_python() -> str:
     return str(exe)
 
 
+#: Консольный процесс без окна (Windows). Где флага нет — 0, и Popen его примет.
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+
+def has_console() -> bool:
+    """Есть ли у этого процесса своя консоль. Под pythonw (задача планировщика «Recovery Lab watch», агент)
+    её нет, и консольный python.exe, которого зовёт `console_python`, открывал на рабочем столе станции
+    своё окно на всё время работы. Так было раз в 2 мин на LAB-VLAD 18.12.2026 19:20–19:25: сессия станции
+    поймала окно python.exe с родителем pythonw `rlab.py --runner --watch` (задача 7642)."""
+    if os.name != "nt":
+        return True
+    try:
+        import ctypes
+        return bool(ctypes.windll.kernel32.GetConsoleWindow())
+    except Exception:       # без ctypes судим по имени интерпретатора
+        return Path(sys.executable).name.lower() != "pythonw.exe"
+
+
+def child_flags() -> int:
+    """creationflags для дочернего процесса, вывод которого идёт в нашу консоль: из консоли
+    (`station_runner.bat` руками) — 0, и вывод исполнителя виден там же; без консоли — NO_WINDOW,
+    и окна на рабочем столе нет."""
+    return 0 if has_console() else NO_WINDOW
+
+
 #: Запуск модуля версии Recovery Lab — то же, что `python -m <модуль>`, но папка версии кладётся в
 #: sys.path явно. Встраиваемый Python станции (python312._pth) при `-m` текущую папку в sys.path не
 #: кладёт и PYTHONPATH не читает, поэтому `python -m station.runner` с cwd = папка версии падал
@@ -323,8 +348,10 @@ class Releases:
         на которых версия и ломается. Данных не читает, диск не трогает."""
         cmd = [self.python, "-I", str(path / Path(LISTING_TOOL)), "--help"]
         try:
+            # Вывод забираем трубами, консоль ему не нужна: без флага под агентом (pythonw) каждая
+            # проверка версии мигала окном python.exe (7642).
             r = subprocess.run(cmd, capture_output=True, timeout=SMOKE_TIMEOUT,
-                               stdin=subprocess.DEVNULL, cwd=str(path))
+                               stdin=subprocess.DEVNULL, cwd=str(path), creationflags=NO_WINDOW)
         except (OSError, subprocess.SubprocessError) as e:
             return {"name": "построитель", "ok": False, "detail": f"не запустился: {e}"}
         if r.returncode != 0:
@@ -521,7 +548,8 @@ def main(argv: list[str] | None = None) -> int:
             print("версии Recovery Lab на станции нет — выкатите её с сервера "
                   "(scripts/station_deploy.py --ref …)", file=sys.stderr)
             return 3
-        return subprocess.call(module_cmd(cur, "station.runner", *rest), cwd=str(cur))
+        return subprocess.call(module_cmd(cur, "station.runner", *rest), cwd=str(cur),
+                               creationflags=child_flags())
     if cur is None:
         print("нет", file=sys.stderr)
         return 3

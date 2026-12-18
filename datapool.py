@@ -858,7 +858,8 @@ class Copier:
         parts = self.root[2:].split("\\")
         share = "\\\\" + "\\".join(parts[:2])
         r = subprocess.run(["net", "use", share, self.password, f"/user:{self.user}", "/persistent:no"],
-                           capture_output=True, timeout=60)
+                           capture_output=True, timeout=60,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))  # агент под pythonw (7642)
         if r.returncode != 0:
             out = (r.stdout + r.stderr).decode("cp866", "replace")
             if "1219" not in out:        # 1219 — подключение к этому серверу уже есть: работаем через него

@@ -179,6 +179,54 @@ def test_исполнитель_из_версии_поднимается_без_
     assert Path(got["file"]).resolve() == (rel.path_of("5555eeee") / "station" / "runner.py").resolve()
 
 
+@pytest.mark.parametrize("console, flags", [(False, rlab.NO_WINDOW), (True, 0)])
+def test_исполнитель_без_консоли_идёт_без_окна(tmp_path, monkeypatch, console, flags):
+    """LAB-VLAD 18.12.2026: задача планировщика «Recovery Lab watch» раз в 2 мин поднимала pythonw
+    `rlab.py --runner --watch`, а тот — консольный python.exe без флага, и на рабочем столе станции
+    открывалось окно (7642). Без своей консоли — CREATE_NO_WINDOW; из консоли (station_runner.bat руками)
+    флага нет, и вывод исполнителя остаётся в ней."""
+    rel = rlab.Releases(tmp_path / "rlab")
+    _, err = rel.receive("6666ffff", make_zip(release_files()), by="тест")
+    assert err is None, err
+    assert rel.activate("6666ffff", by="тест")[1] is None
+    ini = tmp_path / "agent.ini"
+    ini.write_text("[agent]\nrlab_root = %s\n" % (tmp_path / "rlab"), encoding="utf-8")
+    seen = {}
+
+    def fake_call(cmd, **kw):
+        seen.update(kw, cmd=cmd)
+        return 0
+
+    monkeypatch.setattr(rlab, "has_console", lambda: console)
+    monkeypatch.setattr(rlab.subprocess, "call", fake_call)
+
+    assert rlab.main(["--config", str(ini), "--runner", "--watch"]) == 0
+    assert seen["cmd"][-2:] == ["station.runner", "--watch"]
+    assert seen.get("creationflags") == flags
+
+
+def test_консольные_запуски_агента_все_с_creationflags():
+    """Агент, обновлятор и лаунчер работают под pythonw: любой консольный дочерний процесс без
+    creationflags открывает окно на рабочем столе станции (python.exe исполнителя раз в 2 мин, 7642).
+    Новый запуск без флага здесь краснеет — решать о флаге при написании, а не после жалобы с рабочего стола."""
+    import ast
+    here = Path(__file__).resolve().parent
+    calls = {"run", "call", "Popen", "check_output", "check_call"}
+    bad, seen = [], 0
+    for f in sorted(here.glob("*.py")):
+        if f.name.startswith("test_"):
+            continue
+        for node in ast.walk(ast.parse(f.read_text(encoding="utf-8"), str(f))):
+            if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                    and node.func.attr in calls and isinstance(node.func.value, ast.Name)
+                    and node.func.value.id == "subprocess"):
+                seen += 1
+                if not any(k.arg == "creationflags" for k in node.keywords):
+                    bad.append(f"{f.name}:{node.lineno}")
+    assert seen, "запусков subprocess не нашлось — проверка ничего не смотрит"
+    assert not bad, "без creationflags: " + ", ".join(bad)
+
+
 def test_код_станции_только_складывается(tmp_path):
     inc = rlab.Incoming(tmp_path / "incoming")
     data = make_zip({"agent.py": "VERSION = '1.7'\n", "rlab.py": "x = 1\n"})
