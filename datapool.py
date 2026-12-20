@@ -19,19 +19,28 @@
 файлов и байт источника и копии. Агент работает службой Windows: сетевой диск, подключённый в сессии
 пользователя (Z:), ему не виден, поэтому путь — UNC, а учётка шары (если нужна) — `delivery_user` /
 `delivery_password` в agent.ini.
+
+С 1.11 (#6442) выгрузка быстрая и штатная: несколько файлов сразу (`delivery_threads`), куски по 4 МиБ во временный
+`<имя>.lab_part` и только потом переименование, скорость и прогноз в записи копии, отмена, докачка по размеру и времени;
+шару и учётку присылает сервер (`Copier.configure`, файл `delivery.json`) — руками на станции их не вписывают. Имена
+на шаре в составной (NFC) форме Юникода, как у сервера. Отмена, обрыв и отказ убирают только свои временные файлы;
+данные клиента не удаляются нигде.
 """
 from __future__ import annotations
 
 import codecs
+import collections
+import hashlib
 import json
 import logging
 import os
 import re
-import shutil
 import subprocess
 import threading
 import time
+import unicodedata
 import uuid
+from concurrent.futures import ThreadPoolExecutor, wait as cf_wait
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -508,6 +517,37 @@ def pc3000_task_roots() -> list[tuple[str, str]]:
     return list(out.values())
 
 
+def is_pc3000_task_dir(path: str) -> bool:
+    """Папка прямо в Bin PC-3000 — задача, а не часть программы (#6028: серверу на чтение открыты только задачи).
+
+    Признаки — те же, по которым индекс берёт папку из Bin (`scan` → `describe`), без подсчёта образов: номер
+    заказа в начале имени, паспорт PC-3000 (*.info со строкой Source/Destin) или хранилище DE (DSFStor.dsf).
+    Служебное PC-3000 — `!Profiles`, `!Tmp`, `Repository`, `Temp`, `Logs`, `Plugins` (C:\\Program Files\\ACE Lab\\
+    PC-3000\\Bin на машине владельца, 17.12) — не задача никогда, даже с паспортом внутри."""
+    name = os.path.basename(path.rstrip("\\/"))
+    if not name or name.startswith(("!", "$")) or name.lower() in EXTRA_SKIP or name.lower() in BACKUP_DIRS:
+        return False
+    if not os.path.isdir(path) or os.path.islink(path):
+        return False
+    if order_nums(name):
+        return True
+    infos = []
+    for e in _iter_dir(path, _limit(-1)):
+        low = e.name.lower()
+        if low == "dsfstor.dsf" and e.is_dir(follow_symlinks=False):
+            return True
+        if low.endswith(".info") and e.is_file(follow_symlinks=False):
+            infos.append(e)
+    for cand in sorted(infos, key=lambda e: (e.name.lower() != "task.info", e.name.lower()))[:5]:
+        try:
+            parsed = parse_info(read_shared(cand.path))
+        except OSError:
+            continue
+        if "source" in parsed or "destin" in parsed:
+            return True
+    return False
+
+
 class Index:
     """Индекс в памяти + файл рядом с агентом (переживает перезапуск). Скан — в фоне, по таймеру и по просьбе."""
 
@@ -783,29 +823,95 @@ def tree_totals(root: str) -> tuple[int, int, dict[str, tuple[int, float]]]:
     return len(files), total, files
 
 
+class _Cancelled(Exception):
+    """Копию отменили кнопкой: файл бросаем на середине, дальше не идём (не ошибка файла)."""
+
+
 class Copier:
     """Одна копия за раз. Состояние — в файле рядом с агентом: бэк спрашивает ход, перезапуск агента не теряет
-    историю (оборванная копия становится interrupted, повторный запуск докачивает)."""
+    историю (оборванная копия становится interrupted, повторный запуск докачивает).
+
+    1.11 (#6442): копирует несколько файлов сразу (`threads`), кусками во временный `<имя>.lab_part` и только потом
+    переименовывает — оборванный файл не выглядит готовым; ход (файлы, байты, скорость, прогноз) — в записи; копию
+    можно отменить (`cancel`); учётку шары присылает сервер (`configure`, файл `delivery.json`), а не agent.ini."""
 
     PROBE_FILE = "_lab_agent_write_check.txt"
+    ACTIVE = ("queued", "connecting", "counting", "copying", "verifying")
+    PART = ".lab_part"                       # временный файл этой копии; чужих файлов с таким суффиксом не трогаем
+    CHUNK = 4 * 1024 * 1024
+    SPEED_WINDOW = 30.0                      # скорость — по окну, а не за всё время: прогноз следует за сетью
+    PROGRESS_EVERY = 5.0
+    TRIES = 3                                # попыток на файл при сбое шары (OSError)
 
     def __init__(self, state_path: Path, *, root: str, user: str = "", password: str = "", allowed_fn=None,
-                 fresh_sec: float = 600):
+                 fresh_sec: float = 600, threads: int = 8, retry_pause: float = 5.0,
+                 setup_path: Path | None = None):
         self.state_path = state_path
         self.root = root.rstrip("\\/")
         self.user, self.password = user, password
+        self.source = "ini" if self.root else "none"
+        self.setup_path = setup_path
         self.allowed_fn = allowed_fn or (lambda: set())
         self.fresh_sec = fresh_sec
+        self.threads = max(1, min(32, int(threads or 8)))
+        self.retry_pause = retry_pause
         self.lock = threading.Lock()
         self._probe: dict | None = None
+        self._cancels: set[str] = set()
+        self._load_setup()
         try:
             self.items: list[dict] = json.loads(state_path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             self.items = []
         for it in self.items:
-            if it.get("state") in ("queued", "connecting", "counting", "copying", "verifying"):
+            if it.get("state") in self.ACTIVE:
                 it["state"] = "interrupted"
         self._save()
+
+    # ── учётка шары от сервера ──
+    def _load_setup(self) -> None:
+        """Присланная сервером шара и учётка (после перезапуска сервер её ещё не прислал) — главнее agent.ini."""
+        if not self.setup_path:
+            return
+        try:
+            got = json.loads(self.setup_path.read_text(encoding="utf-8"))
+            root, user, password = str(got["root"]).rstrip("\\/"), str(got["user"]), str(got["password"])
+        except (OSError, ValueError, KeyError, TypeError):
+            return
+        if root.startswith("\\\\") and user:
+            self.root, self.user, self.password, self.source = root, user, password, "server"
+
+    def key_fp(self) -> str:
+        """Отпечаток учётки для сверки с сервером: сам пароль не отдаётся и не логируется."""
+        if not self.user:
+            return ""
+        return hashlib.sha256(f"{self.user}\n{self.password}".encode("utf-8")).hexdigest()[:12]
+
+    def setup_info(self) -> dict:
+        return {"source": self.source, "root": self.root, "user": self.user, "key_fp": self.key_fp()}
+
+    def configure(self, root: str, user: str, password: str) -> dict:
+        """Принять шару и учётку от сервера (`POST /delivery/setup`). Только UNC-путь и непустое имя: диск пользователя
+        агенту всё равно не виден. Пока идёт выгрузка — отказ: две шары в одной копии не нужны. → `setup_info()`."""
+        root = str(root or "").strip().rstrip("\\/")
+        user, password = str(user or "").strip(), str(password or "")
+        if not (root.startswith("\\\\") and len(root[2:].split("\\")) >= 2 and all(root[2:].split("\\")[:2])):
+            raise ValueError("шара — только UNC-путь вида \\\\сервер\\папка")
+        if not user or not password:
+            raise ValueError("нужны имя и пароль")
+        if not self.setup_path:
+            raise ValueError("некуда сохранить настройку")
+        with self.lock:
+            if any(i["state"] in self.ACTIVE for i in self.items):
+                raise ValueError("идёт выгрузка — настройку принять после неё")
+        tmp = self.setup_path.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"root": root, "user": user, "password": password,
+                                   "at": _iso(time.time())}, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, self.setup_path)
+        self.root, self.user, self.password, self.source = root, user, password, "server"
+        self._probe = None
+        log.info("шара выдачи от сервера: %s, учётка %s (отпечаток %s)", root, user, self.key_fp())
+        return self.setup_info()
 
     def _save(self) -> None:
         tmp = self.state_path.with_suffix(".tmp")
@@ -820,30 +926,45 @@ class Copier:
         with self.lock:
             return next((dict(i) for i in self.items if i["id"] == cid), None)
 
-    def start(self, src: str) -> tuple[dict | None, str | None]:
-        """→ (запись, ошибка). Источник — только папка из индекса; цель — только `root\\<имя папки>`."""
+    def start(self, src: str, ref: str = "") -> tuple[dict | None, str | None]:
+        """→ (запись, ошибка). Источник — только папка из индекса; цель — только `root\\<имя папки>`. `ref` —
+        номер строки журнала сервера: по нему сервер узнаёт свою копию после рестарта."""
         if not self.root:
-            return None, "выгрузка выключена: в agent.ini нет delivery_root"
+            return None, "выгрузка выключена: нет шары выдачи (ни от сервера, ни в agent.ini)"
         src = os.path.normpath(src or "")
         if os.path.normcase(src) not in self.allowed_fn():
             return None, "папки нет в индексе дисков станции"
         name = os.path.basename(src)
         if not name or name in (".", ".."):
             return None, "у папки нет имени"
+        name = unicodedata.normalize("NFC", name)         # имя папки на шаре — как у сервера (`data_copy.nas_folder`)
         with self.lock:
-            busy = next((i for i in self.items if i["state"] in
-                         ("queued", "connecting", "counting", "copying", "verifying")), None)
+            busy = next((i for i in self.items if i["state"] in self.ACTIVE), None)
             if busy:
                 if os.path.normcase(busy["src"]) == os.path.normcase(src):
                     return dict(busy), None
                 return None, f"идёт другая выгрузка: {busy['src']}"
             rec = {"id": uuid.uuid4().hex[:12], "src": src, "dst": f"{self.root}\\{name}", "state": "queued",
-                   "created_at": _iso(time.time()), "files_total": None, "bytes_total": None,
-                   "files_done": 0, "bytes_done": 0, "skipped": 0, "errors": [], "verify": None}
+                   "ref": str(ref or "")[:40], "created_at": _iso(time.time()), "files_total": None,
+                   "bytes_total": None, "files_done": 0, "bytes_done": 0, "skipped": 0, "errors": [],
+                   "verify": None, "bps": None, "eta_sec": None}
             self.items.append(rec)
             self._save()
-        threading.Thread(target=self._run, args=(rec["id"],), daemon=True).start()
+        threading.Thread(target=self._run, args=(rec["id"],), daemon=True, name="delivery-copy").start()
         return dict(rec), None
+
+    def cancel(self, cid: str) -> tuple[dict | None, str | None]:
+        """Отменить идущую копию: флаг, дальше её проход сам доходит до `cancelled`. Копия уже кончилась — как есть.
+        Данные клиента не удаляются нигде: убираются только временные `.lab_part` этого прохода."""
+        with self.lock:
+            rec = next((i for i in self.items if i["id"] == cid), None)
+            if rec is None:
+                return None, "no such copy"
+            if rec["state"] in self.ACTIVE:
+                self._cancels.add(cid)
+                rec["cancel_requested"] = True
+                self._save()
+            return dict(rec), None
 
     def _set(self, cid: str, **kw) -> None:
         with self.lock:
@@ -852,18 +973,36 @@ class Copier:
                     i.update(kw)
             self._save()
 
-    def _connect(self) -> None:
+    def _net_use(self, share: str) -> str:
+        """`net use` с учёткой шары → пустая строка при успехе, иначе текст ответа."""
+        r = subprocess.run(["net", "use", share, self.password, f"/user:{self.user}", "/persistent:no"],
+                           capture_output=True, timeout=60,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))  # агент под pythonw (7642)
+        return "" if r.returncode == 0 else (r.stdout + r.stderr).decode("cp866", "replace")
+
+    def _connect(self, cid: str | None = None) -> None:
+        """Подключить шару под своей учёткой. 1219 («к этому серверу уже подключены под другой учёткой») — запись
+        могла бы пойти чужой учёткой (например, прежней из agent.ini): пока нет идущей копии (кроме `cid`, которая
+        сама подключается), старое подключение снимаем и подключаемся заново; идёт копия — её не рвём, работаем
+        через имеющееся (запись проверит `probe`, а итог — сверка сервера по API Synology)."""
         if not (self.user and self.root.startswith("\\\\")):
             return
         parts = self.root[2:].split("\\")
         share = "\\\\" + "\\".join(parts[:2])
-        r = subprocess.run(["net", "use", share, self.password, f"/user:{self.user}", "/persistent:no"],
-                           capture_output=True, timeout=60,
-                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))  # агент под pythonw (7642)
-        if r.returncode != 0:
-            out = (r.stdout + r.stderr).decode("cp866", "replace")
-            if "1219" not in out:        # 1219 — подключение к этому серверу уже есть: работаем через него
-                raise RuntimeError(f"нет доступа к шаре {share}: {out.strip()[:200]}")
+        out = self._net_use(share)
+        if not out:
+            return
+        if "1219" not in out:
+            raise RuntimeError(f"нет доступа к шаре {share}: {out.strip()[:200]}")
+        with self.lock:
+            busy = any(i["state"] in self.ACTIVE and i["id"] != cid for i in self.items)
+        if busy:
+            return
+        subprocess.run(["net", "use", share, "/delete", "/y"], capture_output=True, timeout=60,
+                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))  # агент под pythonw (7642)
+        out = self._net_use(share)
+        if out:
+            raise RuntimeError(f"нет доступа к шаре {share}: {out.strip()[:200]}")
 
     def probe(self, max_age: float = 300) -> dict:
         """Может ли агент писать в шару — из своей сессии, а не из сессии пользователя. Агент на станции работает
@@ -906,12 +1045,96 @@ class Copier:
             return {"ok": None, "error": "проверяется", "root": self.root}
         return {k: v for k, v in p.items() if k != "_ts"}
 
+    def _cancelled(self, cid: str) -> bool:
+        return cid in self._cancels
+
+    def _pause(self, cid: str, sec: float) -> None:
+        end = time.monotonic() + sec
+        while time.monotonic() < end and not self._cancelled(cid):
+            time.sleep(min(0.5, max(0.0, end - time.monotonic())))
+
+    def _copy_one(self, cid: str, item: tuple, src_l: str, dst_l: str, c: dict, errors: list, parts: set) -> None:
+        """Один файл: уже лежит (размер, время ±2,1 с) — пропуск; иначе кусками во временный файл, потом переименование
+        и время источника. Сбой шары — `TRIES` попыток с паузой; исчерпаны — в `errors` (сверка потом назовёт файл)."""
+        rel, drel, size, mtime = item
+        if self._cancelled(cid):
+            return
+        s, d = os.path.join(src_l, rel), os.path.join(dst_l, drel)
+        try:
+            st = os.stat(d)
+            same = st.st_size == size and abs(st.st_mtime - mtime) < 2.1
+        except OSError:
+            same = False
+        if same:
+            with self.lock:
+                c["files"] += 1
+                c["bytes"] += size
+                c["skipped"] += 1
+            return
+        part = d + self.PART
+        last: Exception | None = None
+        for attempt in range(self.TRIES):
+            added = 0
+            try:
+                os.makedirs(os.path.dirname(d), exist_ok=True)
+                with self.lock:
+                    parts.add(part)
+                with open(s, "rb") as fi, open(part, "wb") as fo:
+                    while True:
+                        if self._cancelled(cid):
+                            raise _Cancelled()
+                        buf = fi.read(self.CHUNK)
+                        if not buf:
+                            break
+                        fo.write(buf)
+                        added += len(buf)
+                        with self.lock:
+                            c["bytes"] += len(buf)
+                            c["copied"] += len(buf)
+                if added != size:
+                    raise OSError(f"прочитано {added} байт, в описи {size}: файл менялся во время копии")
+                os.replace(part, d)
+                try:
+                    os.utime(d, (mtime, mtime))
+                except OSError as e:               # время не встало — файл целый; докачка узнает его по размеру
+                    log.debug("время файла не поставлено %s: %s", d, e)
+                with self.lock:
+                    parts.discard(part)
+                    c["files"] += 1
+                return
+            except _Cancelled:
+                return
+            except OSError as e:
+                last = e
+                with self.lock:
+                    c["bytes"] -= added                 # попытка не удалась — её байты в ход не идут
+                if attempt + 1 < self.TRIES:
+                    self._pause(cid, self.retry_pause)
+        try:                                           # свой недокачанный временный файл не оставляем
+            os.remove(part)
+        except OSError:
+            pass
+        with self.lock:
+            parts.discard(part)
+            if len(errors) < 50:
+                errors.append(f"{rel}: {last}"[:300])
+            c["failed"] += 1
+
+    def _cleanup_parts(self, parts: set) -> None:
+        for p in list(parts):
+            try:
+                os.remove(p)
+            except OSError:
+                pass
+            parts.discard(p)
+
     def _run(self, cid: str) -> None:
         rec = self.get(cid)
         src, dst = rec["src"], rec["dst"]
+        parts: set = set()
         try:
             self._set(cid, state="connecting", started_at=_iso(time.time()))
-            self._connect()
+            self._connect(cid)
             if not os.path.isdir(long_path(self.root)):
                 raise RuntimeError(f"шара недоступна: {self.root}")
             self._set(cid, state="counting")
@@ -920,42 +1143,54 @@ class Copier:
             if self.fresh_sec and time.time() - newest < self.fresh_sec:
                 raise RuntimeError(f"в папке менялись файлы {int((time.time() - newest) // 60)} мин назад — "
                                    "выгрузку в неё, похоже, ещё пишут; повторить, когда закончится")
-            self._set(cid, state="copying", files_total=n, bytes_total=total)
-            done = skipped = 0
-            done_bytes = 0
-            errors: list[str] = []
-            last = time.monotonic()
-            src_l, dst_l = long_path(src), long_path(dst)
+            # Имя на шаре — в составной (NFC) форме, как у сервера (`data_copy.nas_name`, К45866): иначе сверка сервера
+            # не найдёт файл, а докачка не узнает уже лежащее.
+            items, seen = [], {}
             for rel, (size, mtime) in files.items():
-                s, d = os.path.join(src_l, rel), os.path.join(dst_l, rel)
-                try:
-                    try:
-                        st = os.stat(d)
-                        same = st.st_size == size and abs(st.st_mtime - mtime) < 2.1
-                    except OSError:
-                        same = False
-                    if same:
-                        skipped += 1
-                    else:
-                        os.makedirs(os.path.dirname(d), exist_ok=True)
-                        shutil.copyfile(s, d)
-                        shutil.copystat(s, d)
-                except OSError as e:
-                    if len(errors) < 50:
-                        errors.append(f"{rel}: {e}"[:300])
-                    continue
-                done += 1
-                done_bytes += size
-                if time.monotonic() - last > 5:
-                    self._set(cid, files_done=done, bytes_done=done_bytes, skipped=skipped)
-                    last = time.monotonic()
-            self._set(cid, state="verifying", files_done=done, bytes_done=done_bytes, skipped=skipped,
-                      errors=errors)
+                drel = unicodedata.normalize("NFC", rel)
+                if drel in seen:
+                    raise RuntimeError(f"два файла ложатся на шару одним именем: «{seen[drel]}» и «{rel}»")
+                seen[drel] = rel
+                items.append((rel, drel, size, mtime))
+            self._set(cid, state="copying", files_total=n, bytes_total=total)
+            c = {"files": 0, "bytes": 0, "skipped": 0, "copied": 0, "failed": 0}
+            errors: list[str] = []
+            src_l, dst_l = long_path(src), long_path(dst)
+            t0 = time.monotonic()
+            window = collections.deque([(t0, 0)])
+            with ThreadPoolExecutor(max_workers=self.threads, thread_name_prefix="delivery") as pool:
+                futs = [pool.submit(self._copy_one, cid, it, src_l, dst_l, c, errors, parts) for it in items]
+                pending = set(futs)
+                while pending:
+                    _done, pending = cf_wait(pending, timeout=self.PROGRESS_EVERY)
+                    now = time.monotonic()
+                    with self.lock:
+                        snap = dict(c)
+                    window.append((now, snap["copied"]))
+                    while len(window) > 2 and now - window[0][0] > self.SPEED_WINDOW:
+                        window.popleft()
+                    dt = now - window[0][0]
+                    bps = int((snap["copied"] - window[0][1]) / dt) if dt > 0 else 0
+                    left = max(0, total - snap["bytes"])
+                    self._set(cid, files_done=snap["files"], bytes_done=snap["bytes"], skipped=snap["skipped"],
+                              bps=bps, eta_sec=int(left / bps) if bps > 0 and pending else None)
+            for f in futs:                                  # не OSError (ошибка в самом коде) — тоже в журнал
+                exc = f.exception()
+                if exc is not None and len(errors) < 50:
+                    errors.append(f"{type(exc).__name__}: {exc}"[:300])
+            if self._cancelled(cid):
+                self._cleanup_parts(parts)
+                self._set(cid, state="cancelled", finished_at=_iso(time.time()), bps=None, eta_sec=None,
+                          files_done=c["files"], bytes_done=c["bytes"], skipped=c["skipped"], errors=errors)
+                log.info("выгрузка %s → %s отменена", src, dst)
+                return
+            self._set(cid, state="verifying", files_done=c["files"], bytes_done=c["bytes"], skipped=c["skipped"],
+                      errors=errors, bps=None, eta_sec=None)
             missing = []
             dst_files = dst_bytes = 0
-            for rel, (size, _m) in files.items():
+            for rel, drel, size, _m in items:
                 try:
-                    st = os.stat(os.path.join(dst_l, rel))
+                    st = os.stat(os.path.join(dst_l, drel))
                 except OSError:
                     missing.append(rel)
                     continue
@@ -973,7 +1208,10 @@ class Copier:
                      dst_files, dst_bytes)
         except Exception as e:
             log.exception("выгрузка %s → %s упала", src, dst)
-            self._set(cid, state="failed", error=str(e)[:300], finished_at=_iso(time.time()))
+            self._cleanup_parts(parts)
+            self._set(cid, state="failed", error=str(e)[:300], finished_at=_iso(time.time()), bps=None, eta_sec=None)
+        finally:
+            self._cancels.discard(cid)
 
 
 # ── корзина (1.5, ТЗ §3.2–3.4) ──────────────────────────────────────────────────────────────────────────────

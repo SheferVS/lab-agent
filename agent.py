@@ -72,6 +72,20 @@ LAB-2 на 1.7.1 выполняла команды без разрешения (
 листинг, дело из `jobs_running` живого исполнителя (свежий пульс или жив его процесс) и отметка, по которой
 исполнитель писал не дольше `busy_stale_min` (2 ч) назад; остальное — `stale` в GET /rlab, переключение не держит.
 
+1.10.4 (задача 5306; ветка 15.12, в стволе — с 1.19, сводка 7666) — сколько памяти занимает сам агент: блок `memory`
+в `/health` и `/station` (`rss_mb`, `private_mb`, `peak_mb`, `pid`, `uptime_sec`). Повод — индекс дисков раздувал
+агента до 8,7 ГБ (1.10.3 это лечит); по блоку сторож станции в Recovery Lab видит утечку раньше, чем она уронит агента.
+
+1.11 (задача 6442; ветка 13.12, в стволе — с 1.19, сводка 7666): выгрузка папки на шару выдачи — штатная и
+быстрая. Копирует несколько файлов сразу (`delivery_threads` в agent.ini, по умолчанию 8), кусками во временный `<имя>.lab_part`; в записи копии — файлы, байты,
+скорость (`bps`), прогноз (`eta_sec`) и номер строки журнала сервера (`ref`). `POST /delivery/copy {src, ref}` — как
+раньше, плюс `ref`; `POST /delivery/copies/<id>/cancel` — отмена (данные клиента не удаляются, убираются только свои
+временные файлы). Шару выдачи и учётку присылает сервер — `POST /delivery/setup {root, user, password}`, как корни
+(1.7): хранится в `delivery.json` рядом с agent.ini и главнее `delivery_*` из agent.ini; ответ пароля не содержит, в
+`/health` — `delivery_setup: {source, root, user, key_fp}` (отпечаток учётки для сверки сервером) и `delivery_probe`
+(может ли агент писать в шару из своей сессии). Кнопки «разрешить» этому пути не нужны: он пишет только в шару
+выдачи и ничего не запускает, как и прежняя копия.
+
 1.14 (задача 4873; номер 1.10 у ветки занял 4872, слита задачей 6593) — «что открыто» и подъём после
 перезагрузки: `GET /opened` и блок `opened` в /health.
 Повод: 03.12 LAB-VLAD выпала из сети в 08:18 и вернулась в 13:48, и что на ней было открыто, не знал никто.
@@ -94,6 +108,14 @@ who.session = 0), а `EnumWindows` видит только окна своего
 каких портах, без задач. Через `kernels()` это же получают `/disks` (поле `pc3000` у открытой задачи) и запрет
 листинга по открытой задаче, которые в сессии 0 тоже ничего не видели.
 
+1.16 (задача 6028, Виктор 09.12.2026 ~16:46: «Открыть папки PC-3000»; ветка 17.12, в стволе — с 1.19, сводка 7666) —
+задачи PC-3000 на системном томе серверу на чтение. Задачи, заведённые руками, PC-3000 кладёт в
+…\\ACE Lab\\PC-3000*\\Bin\\<задача>, а C: в `data_roots` нет: 09.12 на LAB-2 `/disks` видел 535 таких папок (в т.ч. PC-3000\\Bin\\46762), а `/tree` и `/file` отвечали 400.
+Теперь `safe_path` (только `/tree` и `/file`) пускает внутрь папки задачи в Bin, найденном так же, как его находит
+индекс (`datapool.pc3000_task_roots`); задача — по признакам индекса (`datapool.is_pc3000_task_dir`). Сам Bin
+(программа, настройки, ключи), `!Profiles`, `Repository` и прочее служебное, остальной C: — закрыты. Запись, корзина
+и удаление не меняются. `/health` → `pc3000_read` — какие Bin открыты; `pc3000_read = off` в agent.ini — закрыть.
+
 1.17 (задача 6943; 1.16 — ветка 6028) — итог команды сервера не теряется. 17.12.2026 заявка №129 (выгрузка К46768,
 24 мин) кончилась на станции, а сервер час ждал ответ на том же соединении и записал «могла успеть выполниться»;
 за всё время ни одна команда дольше ~200 с ответа не вернула. Причину показала №140 (15 мин): агент в 12:30:21
@@ -103,6 +125,26 @@ who.session = 0), а `EnumWindows` видит только окна своего
 `POST /exec {…, "async": true}` отвечает сразу (202), команда идёт до EXEC_ASYNC_MAX_TIMEOUT, а не до часа; на
 каждом соединении — TCP keepalive. `/health` говорит об этом полями `exec_result`, `exec_async`,
 `exec_max_timeout`, `tcp_keepalive`. Разрешение, подпись и одноразовый номер — те же, что у `/exec` с 1.8.
+
+1.18 (задача 7070; ветка 18.12, в стволе — с 1.19, сводка 7666) — «занята» для выкатки только нашей работой.
+Правило Виктора 17.12.2026 ~17:58: работа чужого софта (PC-3000, Data Extractor, Hard Disk Sentinel, R-Studio/DMDE) станцию занятой не делает, их окна никто не
+закрывает; занята — когда работает наш Recovery Lab, и то не всегда: обновление, нужное самому делу, — закрыть,
+обновить, открыть заново. Теперь `station_load`: дела сессии станции (`op=claude` — смотрит, как читает
+PC-3000/DE) — списком `watching`, переключение не держат; помощник рук посреди заявки (`сейчас` в его отметке) —
+держит; `for_jobs` у `/rlab/activate` и `/rlab/release?activate=1` — дела, ради которых обновляемся: не держат,
+агент кладёт им `restart_release`, исполнитель делает их заново из новой версии (кроме образа носителя и записи
+клиенту). После включения агент ждёт прохода сторожа станции из новой версии (`_watch_pass.json`) до 10 мин; сторож
+шёл до выкатки и не прошёл после — откат на прошлую, строка `check` в журнале версий, итог в GET /rlab →
+`after_activate`.
+
+1.19 (задача 7666, 19.12.2026) — сводка принятых, но не влитых веток агента поверх ствола 1.17.1 (7642, консольные
+запуски без окна): выгрузка на шару 1.11 (6442), второй проход обновлятора докладывает новые файлы (4803), память
+агента 1.10.4 (5306), задачи PC-3000 в Bin на чтение 1.16 (6028), «занята» только нашей работой 1.18 (7070). Ветки
+шли каждая своим номером от разных стволов, поэтому номера 1.10.4–1.18 в этой истории — номера веток, а на станции
+всё это впервые стоит вместе с 1.19. Подключение к шаре выдачи (`net use` из 6442) — тоже без окна, как все
+консольные запуски с 1.17.1. Подписанный релиз кода станции (4903, «1.12») НЕ сведён — решение №1181 (19.12): он
+закрывает станции обновления, пока на каждой нет файла ключа, а у сервера — публикатора подписи (#3824); сводится
+отдельно после них. Остаток 5044 («1.12») уже в стволе как 1.15.
 """
 
 import argparse
@@ -147,7 +189,9 @@ LOG_TAIL_BYTES = 256 * 1024
 MAX_LOG_LINES = 500
 _APPEND_LOCK = threading.Lock()
 
-VERSION = "1.17.1"  # 1.17 + консольные запуски без окна: исполнитель «Recovery Lab watch» под pythonw (7642); 1.17 — 6943
+VERSION = "1.19"  # 1.17.1 + сводка 7666: память 1.10.4 (5306), выгрузка на шару 1.11 (6442), updater healed (4803), задачи PC-3000 в Bin 1.16 (6028), «занята» только нашей работой 1.18 (7070); 4903 — ждёт #3824; 1.17.1 — без окна (7642), 1.17 — 6943
+
+DELIVERY_SETUP_FILE = "delivery.json"       # шара и учётка выдачи от сервера (1.11, #6442)
 
 # ── Запуск команд с нашего сервера (1.6, #4279; разрешение — 1.8/#4570, вернулось в 1.9) ──
 # Виктор 26.11 ~16:28 на вопрос, что разрешить агенту станции LAB-2: «Любая команда». На Windows 8.1 Claude не
@@ -597,6 +641,65 @@ def _age_sec(when) -> int | None:
     return int((datetime.now(timezone.utc) - stamp).total_seconds())
 
 
+_STARTED_AT = time.time()
+
+
+def _mb(num) -> float:
+    return round(float(num) / (1024 * 1024), 1)
+
+
+def _memory_windows() -> dict:
+    import ctypes
+    from ctypes import wintypes
+
+    class Counters(ctypes.Structure):                       # PROCESS_MEMORY_COUNTERS_EX
+        _fields_ = [("cb", wintypes.DWORD), ("PageFaultCount", wintypes.DWORD),
+                    ("PeakWorkingSetSize", ctypes.c_size_t), ("WorkingSetSize", ctypes.c_size_t),
+                    ("QuotaPeakPagedPoolUsage", ctypes.c_size_t), ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t), ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                    ("PagefileUsage", ctypes.c_size_t), ("PeakPagefileUsage", ctypes.c_size_t),
+                    ("PrivateUsage", ctypes.c_size_t)]
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.GetCurrentProcess.restype = wintypes.HANDLE
+    kernel.K32GetProcessMemoryInfo.argtypes = [wintypes.HANDLE, ctypes.POINTER(Counters), wintypes.DWORD]
+    kernel.K32GetProcessMemoryInfo.restype = wintypes.BOOL
+    c = Counters()
+    c.cb = ctypes.sizeof(c)
+    if not kernel.K32GetProcessMemoryInfo(kernel.GetCurrentProcess(), ctypes.byref(c), c.cb):
+        raise OSError("GetProcessMemoryInfo: код %s" % ctypes.get_last_error())
+    return {"rss_mb": _mb(c.WorkingSetSize), "peak_mb": _mb(c.PeakWorkingSetSize), "private_mb": _mb(c.PrivateUsage)}
+
+
+def _memory_proc() -> dict:
+    vals = {}
+    with open("/proc/self/status", encoding="ascii", errors="replace") as f:
+        for line in f:
+            key, _, rest = line.partition(":")
+            if key in ("VmRSS", "VmHWM", "VmData"):
+                vals[key] = int(rest.split()[0]) * 1024          # kB
+    return {"rss_mb": _mb(vals["VmRSS"]), "peak_mb": _mb(vals["VmHWM"]), "private_mb": _mb(vals["VmData"])}
+
+
+def process_memory() -> dict:
+    """Блок `memory` в /health и /station: сколько памяти занимает сам агент (задача 5306).
+
+    `rss_mb` — рабочий набор процесса сейчас, `peak_mb` — его пик с запуска, `private_mb` — выделенная
+    процессом (коммит: её Windows не урезает под давлением, в отличие от рабочего набора; 05.12 замер
+    3,6 ГБ → 0,4 ГБ за минуты не был освобождением). `uptime_sec` — чтобы рост читался во времени.
+
+    Только стандартная библиотека. Замер не должен ронять /health: по нему обновлятор решает, что версия
+    встала (`updater.install_update`), поэтому при сбое — `error` и пустые числа, а не исключение."""
+    out = {"rss_mb": None, "peak_mb": None, "private_mb": None, "pid": os.getpid(),
+           "uptime_sec": int(time.time() - _STARTED_AT)}
+    try:
+        out.update(_memory_windows() if os.name == "nt" else _memory_proc())
+    except Exception as e:
+        log.warning("память агента не измерена: %s", e)
+        out["error"] = str(e)[:200]
+    return out
+
+
 def hands_health() -> dict:
     """Блок `hands` в /health: есть ли «руки» на станции и чем они заняты. Секретов здесь нет — /health
     отвечает и с loopback, а сам секрет виден только как «задан/не задан».
@@ -901,6 +1004,15 @@ ACTIVE_JOB_STATES = {"queued", "running", "waiting_answer", "waiting_selection",
 BUSY_JOB_STATES = ("running", "cancel_requested", "extracting")
 BUSY_STALE_SEC = 2 * 3600   # без записей исполнителя дольше — отметка зависла (как STALE_JOB_SEC в station/runner_task.py, 4828)
 PID_BORN_SLACK_SEC = 5      # процесс создан позже записи пульса больше чем на это — номер уже не исполнителя
+# Операции дела, которые ведёт не исполнитель, а сессия станции на рабочем столе (`claude`, 5561): разведка и
+# наблюдение за тем, как читает PC-3000/DE. Носитель она не держит, процесс у неё свой и переключение его не
+# обрывает — выкатку такое дело не держит, а видно в GET /rlab списком `watching` (7070).
+WATCH_JOB_OPS = ("claude",)
+# Дела, которые нельзя «закрыть, обновить и открыть заново» ради обновления (7070, правило 17.12 п.3): держат всегда.
+NO_RESTART_OPS = {"image": "образ носителя: каждое чтение заново тратит ресурс деградирующего носителя",
+                  "deliver": "запись выгрузки клиенту: оборванная запись оставит на его носителе полувыгрузку"}
+RESTART_MARK = "restart_release"   # отметка в папке дела: закрыть модуль и сделать дело заново из версии `to`
+HANDS_DOING_STALE_SEC = 30 * 60    # заявка рукам «идёт» дольше — зависла, переключение не держит (95% — 65 с, #5604)
 PATH_RE = re.compile(r"^[A-Za-z]:[\\/]")
 
 try:                # монитор PC-3000 по заголовкам окон + опись плат ACE — только чтение
@@ -1004,35 +1116,63 @@ def _led_jobs(pulse: dict) -> list[str]:
     return out
 
 
-def station_load(now: float | None = None) -> dict:
-    """Чем станция занята прямо сейчас (`busy`) — и что только похоже на занятость (`stale`).
+def station_load(now: float | None = None, for_jobs=()) -> dict:
+    """Чем станция занята прямо сейчас (`busy`), что только наблюдает (`watching`) и что лишь похоже на
+    занятость (`stale`).
 
-    Под `busy` версию Recovery Lab не переключаем и не откатываем (ТЗ 4688, границы: «не перезапускать,
-    пока идёт листинг или задание по носителю клиента»). Это:
+    Правило Виктора 17.12.2026 ~17:58 (7070): работа чужого софта (PC-3000, Data Extractor, Hard Disk
+    Sentinel, R-Studio/DMDE) станцию занятой НЕ делает — её окна и процессы здесь не смотрят вовсе. «Занята» —
+    только когда сейчас работает НАШ Recovery Lab: под `busy` версию не переключаем и не откатываем
+    (ТЗ 4688: «не перезапускать, пока идёт листинг или задание по носителю клиента»). Это:
       - идущий листинг — процесс построителя, который агент запустил сам и который ещё жив;
       - дело из пульса исполнителя (`_runner.json: jobs_running`), пока исполнитель жив: пульс свежий
         ИЛИ жив его процесс (`pid`). Одного `alive` мало: во время долгого дела исполнитель Recovery Lab
         пульс не обновляет (`station/runner.py: spawn_and_watch`), и через три опроса пульс «гаснет»
         под идущим чтением носителя;
       - `jobs_active` > 0 в свежем пульсе без имён дел (исполнитель 1.3);
-      - отметка `running` / `cancel_requested` / `extracting` в папке дела, по которой исполнитель
-        писал (`state.json`, `events.jsonl`) не раньше BUSY_STALE_SEC назад — дело кто-то ведёт.
+      - отметка `running` / `cancel_requested` / `extracting` в папке дела исполнителя, по которой он
+        писал (`state.json`, `events.jsonl`) не раньше BUSY_STALE_SEC назад — дело кто-то ведёт;
+      - помощник рук посреди заявки (`сейчас` в его отметке): нажатие в окно комплекса не обрываем.
+    `watching` — задание сессии станции (`op` из WATCH_JOB_OPS): она смотрит, как читает PC-3000/DE, носитель
+    не держит, её процесс переключение не обрывает — выкатку она не держит (7070: иначе наблюдение держало
+    выкатку до 6 ч, сервер ждёт занятую станцию `WAIT_MAX_MIN`).
+    `for_jobs` — дела, ради которых и обновляемся (правило 17.12, п.3: «Recovery Lab чего-то не умеет — закрыть,
+    обновить, открыть заново и продолжить»): такое дело уходит в `restart`, а не в `busy`, — после включения
+    агент кладёт ему отметку RESTART_MARK, исполнитель закрывает модуль и делает дело заново из новой версии.
+    Кроме NO_RESTART_OPS: образ носителя и запись клиенту держат всегда.
     `stale` — отметка «в работе», которую исполнитель не ведёт и по которой давно ничего не писал: её
     оставил упавший или перезапущенный посреди дела исполнитель, и сама она не снимется. Переключение
     она не держит (задача 4879: на LAB-VLAD K46691 с 20.11 и K46749 с 30.11 при живом исполнителе с
     `jobs_running: []` держали каждую выкатку), а видна в GET /rlab — разбирает её человек.
     """
     now = time.time() if now is None else now
+    wanted = {str(j) for j in (for_jobs or ()) if str(j)}
     busy: list[str] = []
+    watching: list[str] = []
     stale: list[str] = []
+    restart: list[str] = []
+    out = {"busy": busy, "watching": watching, "stale": stale, "restart": restart}
+
+    def ours(job_id: str, text: str, op: str) -> None:
+        """Наша работа по делу: держит выкатку, если не названа в `for_jobs` и её можно начать заново."""
+        if job_id in wanted:
+            if op in NO_RESTART_OPS:
+                busy.append(f"{text} — обновление для этого дела не ждёт только то, что можно открыть "
+                            f"заново, а «{op}» — нет ({NO_RESTART_OPS[op]})")
+                return
+            restart.append(job_id)
+            return
+        busy.append(text)
+
     if LISTINGS is not None:
         try:
             busy += [f"идёт листинг {it.get('id')}" for it in LISTINGS.list() if it.get("running")]
         except OSError as e:
             log.warning("не прочитать идущие листинги (%s)", e)
+    hands_load(now, busy, stale)
     root = jobs_root()
     if root is None or not root.is_dir():
-        return {"busy": busy, "stale": stale}
+        return out
 
     pulse = runner_pulse(now) or {}
     led, live = _led_jobs(pulse), False
@@ -1041,7 +1181,8 @@ def station_load(now: float | None = None) -> dict:
     elif led and runner_pid_alive(pulse.get("pid"), _iso_ts(pulse.get("at"))):
         live, how = True, f"пульс {pulse.get('age_sec')} с назад, но процесс {pulse.get('pid')} жив"
     if live:
-        busy += [f"исполнитель ведёт задание {j} ({how})" for j in led]
+        for j in led:
+            ours(j, f"исполнитель ведёт задание {j} ({how})", job_op(root / j))
     if pulse.get("alive") and not led:
         # Исполнитель 1.3 (LAB-VLAD) считает в пульсе `jobs_active` — то, что ведёт сам (05.12: 0 при двух
         # зависших `running`). Число без имён — тоже работа: лучше не переключить, чем угадать.
@@ -1061,9 +1202,15 @@ def station_load(now: float | None = None) -> dict:
         state = job_state(d)
         if state not in BUSY_JOB_STATES:
             continue
+        op = job_op(d)
         last = _executor_wrote_at(d, now)
         if last is not None and now - last <= limit:
-            busy.append(f"задание {d.name} в работе ({state}, исполнитель писал {int((now - last) // 60)} мин назад)")
+            ago = int((now - last) // 60)
+            if op in WATCH_JOB_OPS:
+                watching.append(f"задание {d.name} ({op}, {state}, писало {ago} мин назад) — сессия станции "
+                                f"смотрит, носитель не держит: выкатку не держит")
+            else:
+                ours(d.name, f"задание {d.name} в работе ({state}, исполнитель писал {ago} мин назад)", op)
         elif last is None:
             stale.append(f"задание {d.name}: отметка {state}, а исполнитель по нему ничего не писал — "
                          f"переключение не держит")
@@ -1072,7 +1219,42 @@ def station_load(now: float | None = None) -> dict:
                    else "в пульсе исполнителя его нет")
             stale.append(f"задание {d.name}: застряло с {_mtime_iso(last)} (отметка {state}, "
                          f"{_age_text(now - last)} без записей исполнителя, {who}) — переключение не держит")
-    return {"busy": busy, "stale": stale}
+    return out
+
+
+def job_op(d: Path) -> str:
+    """Операция дела из `job.json` (его пишет агент по просьбе сервера). Не прочиталось — ''."""
+    try:
+        data = json.loads((d / "job.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return ""
+    return str((data.get("op") if isinstance(data, dict) else "") or "").strip().lower()
+
+
+def hands_load(now: float, busy: list, stale: list) -> None:
+    """Помощник рук посреди заявки — тоже наша работа (7070, п.3 задачи): нажатие в окно комплекса не обрываем.
+
+    Помощник пишет в свою отметку `сейчас` = {id, действие, с} на время выполнения заявки и снимает после
+    (`modules/pc3000/hands.py: _round`). Отметка старше HANDS_DOING_STALE_SEC — заявка зависла или помощник
+    умер посреди неё: такое переключение не держит (`stale`), иначе одна упавшая заявка держала бы выкатку
+    вечно. Сам помощник уходит на новую версию только между заявками, поэтому переключение под нажатием его
+    не обрывает — держим ради порядка: сначала нажатие, потом версия."""
+    try:
+        was = json.loads((hands_dir() / HANDS_STATE_FILE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+    doing = was.get("сейчас") if isinstance(was, dict) else None
+    if not isinstance(doing, dict) or not doing:
+        return
+    what = f"заявка рукам {doing.get('id') or '?'} ({doing.get('действие') or '?'})"
+    age = _age_sec(doing.get("с"))
+    if age is None:
+        stale.append(f"{what}: время начала не разобралось — переключение не держит")
+    elif age <= HANDS_DOING_STALE_SEC:
+        busy.append(f"руки выполняют {what} {age} с")
+    else:
+        stale.append(f"{what}: начата {age // 60} мин назад и не закончена — помощник завис или умер посреди "
+                     f"неё, переключение не держит")
 
 
 def _executor_wrote_at(d: Path, now: float) -> float | None:
@@ -1097,9 +1279,10 @@ def _age_text(sec: float) -> str:
     return f"{hours} ч" if hours < 48 else f"{hours // 24} сут"
 
 
-def station_busy() -> list[str]:
-    """Только живая работа станции — её спрашивают `rlab.Releases.activate/rollback` (busy_fn)."""
-    return station_load()["busy"]
+def station_busy(for_jobs=()) -> list[str]:
+    """Только живая работа станции — её спрашивают `rlab.Releases.activate/rollback` (busy_fn). Наблюдатели
+    (`watching`) и дела, ради которых обновляемся (`for_jobs` → `restart`), сюда не входят (7070)."""
+    return station_load(for_jobs=for_jobs)["busy"]
 
 
 def stale_note(what: str) -> list[str]:
@@ -1117,6 +1300,175 @@ def busy_stale_sec() -> float:
         return max(60.0, float(CONFIG.get("busy_stale_min", BUSY_STALE_SEC / 60)) * 60)
     except (TypeError, ValueError):
         return float(BUSY_STALE_SEC)
+
+
+# ── Включение версии: дела «для обновления» и проверка после включения (1.18, задача 7070) ──
+# Сторож станции (`station/watch.py` Recovery Lab) каждый проход пишет WATCH_PASS_FILE: когда прошёл и из какой
+# версии. Наблюдение за вычиткой PC-3000/DE — это он; переключение версии его не обрывает, но новая версия может
+# его сломать. Поэтому после включения агент ждёт прохода сторожа ИЗ НОВОЙ версии, и если до выкатки сторож шёл,
+# а после — нет, откатывает на прошлую (как при непрошедшей проверке версии).
+WATCH_PASS_FILE = "_watch_pass.json"
+WATCH_PASS_FRESH_SEC = 15 * 60   # проход сторожа свежее — наблюдение до выкатки шло (сторож ходит раз в 2 мин)
+AFTER_CHECK_SEC = 10 * 60        # за столько после включения сторож новой версии обязан пройти
+AFTER_POLL_SEC = 15
+AFTER: dict = {}                 # итог последней проверки после включения — GET /rlab → after_activate
+AFTER_LOCK = threading.Lock()
+
+
+def _ref12(ref) -> str:
+    return str(ref or "").strip().lower()[:12]
+
+
+def watch_pass() -> dict | None:
+    """Последний проход сторожа станции: `{at, ref, …, _t, path}` или None. Сторож пишет его рядом со своим
+    журналом — в папке журнала агента (`logfile`), без неё — в папке дел (`station/watch.py: log_path`)."""
+    places = []
+    if CONFIG.get("logfile"):
+        places.append(Path(str(CONFIG["logfile"])).resolve().parent / WATCH_PASS_FILE)
+    root = jobs_root()
+    if root is not None:
+        places.append(root / WATCH_PASS_FILE)
+    best = None
+    for p in places:
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        t = _iso_ts(data.get("at")) if isinstance(data, dict) else None
+        if t is not None and (best is None or t > best["_t"]):
+            best = dict(data, _t=t, path=str(p))
+    return best
+
+
+def watching_jobs() -> list[str]:
+    """Номера дел-наблюдателей, которые сейчас «в работе» (то же, что `watching` у station_load)."""
+    root = jobs_root()
+    if root is None or not root.is_dir():
+        return []
+    out = []
+    for d in sorted(root.iterdir()):
+        if (d.is_dir() and JOB_ID_RE.match(d.name) and (d / "job.json").is_file()
+                and job_state(d) in BUSY_JOB_STATES and job_op(d) in WATCH_JOB_OPS):
+            out.append(d.name)
+    return out
+
+
+def mark_restart(job_ids, ref: str, by: str) -> list[str]:
+    """Делам, ради которых обновились, — отметка RESTART_MARK: исполнитель (`station/runner.py`) закрывает модуль,
+    возвращает дело в очередь и выходит; сторож поднимает его из новой версии, и он делает дело заново. Отметка
+    действует, только пока текущая версия — `to`: сорвалось включение — она ничего не перезапустит."""
+    root = jobs_root()
+    done = []
+    for j in job_ids or ():
+        d = root / str(j) if root is not None else None
+        if d is None or not d.is_dir():
+            continue
+        try:
+            (d / RESTART_MARK).write_text(json.dumps({"to": ref, "at": _now_z(), "by": by}, ensure_ascii=False),
+                                          encoding="utf-8")
+            done.append(str(j))
+        except OSError as e:
+            log.warning("отметка перезапуска делу %s не записана: %s", j, e)
+    return done
+
+
+def _now_z(t: float | None = None) -> str:
+    return datetime.fromtimestamp(time.time() if t is None else t, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def after_activate(ref: str, at: float, before: dict | None, watching: list[str], *, prev: str | None = None,
+                   wait: float = AFTER_CHECK_SEC, poll: float = AFTER_POLL_SEC,
+                   sleep=time.sleep, clock=time.time) -> dict:
+    """Проверка после включения версии `ref` в момент `at` (7070, п.2 задачи). → итог, он же в AFTER.
+
+    Сторож до выкатки шёл (`before` свежее WATCH_PASS_FRESH_SEC) и шёл из прежней текущей версии `prev` (сторож из
+    клона или чужой папки новую версию не возьмёт никогда — ждать его прохода из неё нечестно, это был бы
+    ложный откат) — ждём его проход из `ref` не дольше `wait`;
+    не дождались — откат на прошлую (`RLAB.rollback`) и строка `check` в журнал версий. Сторож не шёл — проверять
+    нечего: так и говорим, не откатываем. Дела-наблюдатели (`watching`): пишут ли они после включения — их
+    процесс переключение не обрывает, поэтому это только сведения, отката по ним нет. Пока ждём, на станции
+    включили другую версию — проверка снимается: судить новую версию будет её собственная проверка.
+    """
+    res = {"ref": ref, "at": _now_z(at), "state": "checking", "watch": "", "jobs": {}, "rolled_back": False}
+    _after_put(res)
+    fresh = before is not None and at - before["_t"] <= WATCH_PASS_FRESH_SEC
+    follows = before is not None and (prev is None or _ref12(before.get("ref")) == _ref12(prev))
+    seen = None
+    if fresh and not follows:
+        fresh = False
+    if fresh:
+        while True:
+            got = watch_pass()
+            if got and got["_t"] >= at - 1 and _ref12(got.get("ref")) == _ref12(ref):
+                seen = got
+                break
+            if RLAB is not None and _ref12(RLAB.current_ref()) != _ref12(ref):
+                res.update(state="superseded", watch=f"пока ждали сторожа, текущей стала {RLAB.current_ref()} — "
+                                                     f"проверку снимаю")
+                return _after_put(res)
+            if clock() >= at + wait:
+                break
+            sleep(poll)
+    for j in watching:
+        d = jobs_root() / j if jobs_root() is not None else None
+        last = _executor_wrote_at(d, clock()) if d is not None else None
+        state = job_state(d) if d is not None else "?"
+        res["jobs"][j] = ("пишет после включения" if last is not None and last >= at
+                          else f"закончено ({state})" if state not in BUSY_JOB_STATES
+                          else "после включения не писало")
+    if not fresh and before is not None and not follows:
+        was = before.get("ref") or "не из выкаченной"
+        res.update(state="no_watch", watch=(f"сторож до выкатки шёл не из текущей версии ({was} при текущей "
+                                            f"{prev or '—'}) — новую он не возьмёт, проверять нечего, не откатываю"))
+    elif not fresh:
+        res.update(state="no_watch", watch=("сторож до выкатки не шёл" + (
+            f" (последний проход {before.get('at')})" if before else " (отметки прохода нет)") +
+            " — проверять нечего, не откатываю"))
+    elif seen is not None:
+        res.update(state="ok", watch=f"сторож прошёл из {_ref12(ref)} в {seen.get('at')}")
+    else:
+        res.update(state="failed", watch=f"сторож шёл до выкатки ({before.get('at')}), а из {_ref12(ref)} за "
+                                         f"{int(wait // 60)} мин не прошёл ни разу")
+    if RLAB is not None:
+        RLAB.say("check", res["state"] != "failed", ref, f"после включения: {res['watch']}; наблюдатели: "
+                 + ("; ".join(f"{k} — {v}" for k, v in res["jobs"].items()) or "нет"), "агент (7070)")
+        if res["state"] == "failed" and _ref12(RLAB.current_ref()) == _ref12(ref):
+            st, err = RLAB.rollback(by="агент: наблюдение не поднялось после включения (7070)")
+            res["rolled_back"] = err is None
+            res["rollback"] = err or f"откат на {(st or {}).get('current')}"
+    if res["state"] == "failed":
+        log.warning("проверка после включения %s: %s", ref, res)
+    else:
+        log.info("проверка после включения %s: %s", ref, res["watch"])
+    return _after_put(res)
+
+
+def _after_put(res: dict) -> dict:
+    with AFTER_LOCK:
+        AFTER.clear()
+        AFTER.update(res)
+    return res
+
+
+def activate_rlab(ref: str, by: str, force: bool = False, for_jobs=(), check: bool = True):
+    """Включить версию и запустить проверку после включения. → (status, error, extra) — extra в ответ сервера:
+    `restarted` (дела, которым ушла отметка перезапуска), `after_activate` (что и сколько будем проверять)."""
+    before = watch_pass()
+    prev = RLAB.current_ref()
+    watching = watching_jobs()
+    restart = station_load(for_jobs=for_jobs)["restart"] if for_jobs else []
+    st, err = RLAB.activate(ref, by=by, force=force, for_jobs=for_jobs)
+    if err:
+        return st, err, {}
+    at = time.time()
+    extra = {"restarted": mark_restart(restart, st.get("current") or ref, by) if restart else [],
+             "watching": watching}
+    if check:
+        threading.Thread(target=after_activate, args=(st.get("current") or ref, at, before, watching),
+                         kwargs={"prev": prev}, name="rlab-after-activate", daemon=True).start()
+        extra["after_activate"] = (f"жду прохода сторожа из новой версии до {int(AFTER_CHECK_SEC // 60)} мин; "
+                                   f"итог — GET /rlab → after_activate")
+    return st, None, extra
 
 
 def setup_rlab() -> None:
@@ -1178,6 +1530,16 @@ def _paths_in(obj, out: set, depth: int = 0) -> None:
     elif isinstance(obj, (list, tuple)):
         for v in obj:
             _paths_in(v, out, depth + 1)
+
+
+def delivery_health() -> dict:
+    """Для `/health` (1.9, #6442): откуда шара выдачи и можно ли в неё писать. Пароля здесь нет и не будет: только
+    отпечаток `key_fp`, по которому сервер узнаёт, что станции уже отдана нужная учётка."""
+    if COPIER is None:
+        return {"delivery_setup": {"source": "none", "root": "", "user": "", "key_fp": ""}, "delivery_threads": 0,
+                "delivery_probe": None}
+    return {"delivery_setup": COPIER.setup_info(), "delivery_threads": COPIER.threads,
+            "delivery_probe": COPIER.probe_status() if COPIER.root else None}
 
 
 def busy_paths() -> set:
@@ -1243,7 +1605,9 @@ def setup_datapool(start_thread: bool = True) -> None:
                              user=CONFIG.get("delivery_user", "").strip(),
                              password=CONFIG.get("delivery_password", ""),
                              allowed_fn=(POOL.paths if POOL else (lambda: set())),
-                             fresh_sec=float(CONFIG.get("delivery_fresh_min", 10)) * 60)
+                             fresh_sec=float(CONFIG.get("delivery_fresh_min", 10)) * 60,
+                             threads=int(CONFIG.get("delivery_threads", 8) or 8),
+                             setup_path=state_dir() / DELIVERY_SETUP_FILE)
     # Корзина: удаляет только то, что индекс нашёл сам, поэтому `index = off` — это и «удалять нечего».
     TRASH = datapool.Trash(state_dir() / "folder_trash.json",
                            allowed_fn=(POOL.paths if POOL else (lambda: set())),
@@ -1312,6 +1676,62 @@ def safe_path(raw: str) -> Path | None:
             return target
         except ValueError:
             continue
+    return pc3000_task_path(target)
+
+
+# ── задачи PC-3000 на системном томе: только чтение (#6028) ──
+# Виктор 09.12 ~16:46: «Открыть папки PC-3000» — серверу на чтение (опись /tree и файл /file) папки задач в
+# …\ACE Lab\PC-3000*\Bin\<задача>; Windows, профили и ключи станции закрыты. Задачи, заведённые руками, PC-3000 кладёт
+# туда, а data_roots C: не включает: индекс (/disks) видел 535 таких папок на LAB-2, открыть не мог ни одну.
+# Открыто ровно то, что ниже: сам Bin (программа, её настройки и ключи), служебные подпапки (!Profiles, Repository…)
+# и папки без признаков задачи — нет. safe_path зовут только GET /tree и GET /file: запись, корзина и удаление
+# сюда не ведут (корзина — datapool.Trash, системный том у неё закрыт своим запретом, #5323).
+PC3000_BINS_TTL_SEC = 600
+_PC3000_BINS: dict = {"at": None, "bins": []}
+_PC3000_BINS_LOCK = threading.Lock()
+
+
+def pc3000_read_bins() -> list[Path]:
+    """Папки Bin PC-3000 этой машины (как их находит индекс — datapool.pc3000_task_roots), внутри которых задачи
+    открыты на чтение. `pc3000_read = off` в agent.ini — закрыть. Перечень освежается раз в 10 минут: PC-3000
+    поставили или переставили — агента перезапускать не нужно."""
+    if str(CONFIG.get("pc3000_read", "on")).strip().lower() in ("0", "off", "false", "no"):
+        return []
+    with _PC3000_BINS_LOCK:
+        now = time.monotonic()
+        if _PC3000_BINS["at"] is not None and now - _PC3000_BINS["at"] < PC3000_BINS_TTL_SEC:
+            return list(_PC3000_BINS["bins"])
+        bins: list[Path] = []
+        try:
+            import datapool
+            for raw, _product in datapool.pc3000_task_roots():
+                try:
+                    bins.append(Path(raw).resolve())
+                except Exception as e:
+                    log.warning("папка PC-3000 %s не раскрывается: %s", raw, e)
+        except Exception as e:  # ImportError — datapool ещё не доехал (см. start_datapool), прочее — реестр
+            log.warning("папки задач PC-3000 не найдены: %s", e)
+        _PC3000_BINS.update(at=now, bins=bins)
+        return list(bins)
+
+
+def pc3000_task_path(target: Path) -> Path | None:
+    """`target` (уже resolve) лежит внутри папки задачи PC-3000 (Bin\\<задача>\\…) — он же, иначе None.
+    Сам Bin и всё, что не задача, — None."""
+    for b in pc3000_read_bins():
+        try:
+            rel = target.relative_to(b)
+        except ValueError:
+            continue
+        if not rel.parts:
+            return None
+        try:
+            import datapool
+            ok = datapool.is_pc3000_task_dir(str(b / rel.parts[0]))
+        except Exception as e:
+            log.warning("проверка задачи PC-3000 %s: %s", b / rel.parts[0], e)
+            ok = False
+        return target if ok else None
     return None
 
 
@@ -1639,10 +2059,13 @@ class Handler(BaseHTTPRequestHandler):
                 roots = [{"path": str(r), "exists": r.exists()} for r in _roots()]
                 jr = jobs_root()
                 self._json({"ok": True, "name": CONFIG.get("name", ""), "version": VERSION, "roots": roots,
+                            # папки Bin PC-3000, чьи задачи открыты на чтение мимо data_roots (#6028)
+                            "pc3000_read": [str(b) for b in pc3000_read_bins()],
                             "jobs": bool(jr) and jr.exists(), "commit": git_commit(),
                             "disks_index": POOL is not None, "folder_sizes": SIZER is not None,
                             "folder_trash": TRASH is not None,
                             "delivery": bool(COPIER and COPIER.root), "exec": exec_enabled(),
+                            **delivery_health(),
                             # станция проверяет разрешение сервера у /exec: по этому полю сервер понимает,
                             # что кнопка Виктора действует (`lab_exec_gate._agent_requires_approval`)
                             "exec_approval": True,
@@ -1660,6 +2083,8 @@ class Handler(BaseHTTPRequestHandler):
                             # что открыто сейчас и что было перед последней перезагрузкой (задача 4873)
                             "opened": opened_health(),
                             "listings": LISTINGS is not None, "pc3000": pc3000mon is not None,
+                            # сколько памяти занимает сам агент: по ней сторож видит утечку (задача 5306)
+                            "memory": process_memory(),
                             # какая версия Recovery Lab стоит на станции (задача 4688)
                             "rlab": None if RLAB is None else
                                     {"ref": RLAB.current_ref() or None, "prev": RLAB.prev_ref() or None,
@@ -1745,8 +2170,13 @@ class Handler(BaseHTTPRequestHandler):
                 if RLAB is None:
                     self._json({"error": "rlab disabled (нет rlab.py)"}, 404)
                     return
-                load = station_load()      # busy и stale — из одного снимка (4879)
-                self._json(dict(RLAB.status(), busy=load["busy"], stale=load["stale"],
+                load = station_load()      # busy, watching и stale — из одного снимка (4879, 7070)
+                wp = watch_pass()
+                with AFTER_LOCK:
+                    after = dict(AFTER)
+                self._json(dict(RLAB.status(), busy=load["busy"], stale=load["stale"], watching=load["watching"],
+                                watch_pass=({k: v for k, v in wp.items() if k != "_t"} if wp else None),
+                                after_activate=after or None,
                                 station={"revision": git_commit(), "version": VERSION,
                                          "incoming": INCOMING.items() if INCOMING else []}))
 
@@ -1759,6 +2189,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({"name": CONFIG.get("name", ""), "agent_version": VERSION,
                             "now": _mtime_iso(datetime.now(timezone.utc).timestamp()),
                             "runner": runner_pulse(), "volumes": list_volumes(),
+                            "memory": process_memory(),
                             "logs": log_tails(lines),
                             # может ли агент писать в шару выдачи из своей сессии (S4U — без сетевых учёток)
                             "delivery": COPIER.probe_status() if COPIER and COPIER.root else None})
@@ -1830,11 +2261,23 @@ class Handler(BaseHTTPRequestHandler):
                 if COPIER is None:
                     self._json({"error": "delivery disabled"}, 404)
                     return
-                item, err = COPIER.start(str(body.get("src") or ""))
+                item, err = COPIER.start(str(body.get("src") or ""), ref=str(body.get("ref") or ""))
                 if err:
                     self._json({"error": err}, 409)
                     return
                 log.info("выгрузка: %s → %s (запрос бэка)", item["src"], item["dst"])
+                self._json({"ok": True, "copy": item})
+            elif route == "/delivery/setup":
+                self._post_delivery_setup()
+            elif route.startswith("/delivery/copies/") and route.endswith("/cancel"):
+                if COPIER is None:
+                    self._json({"error": "delivery disabled"}, 404)
+                    return
+                item, err = COPIER.cancel(route.split("/")[3])
+                if err:
+                    self._json({"error": err}, 404)
+                    return
+                log.info("выгрузка %s: отмена (запрос бэка), состояние %s", item["id"], item["state"])
                 self._json({"ok": True, "copy": item})
             elif route == "/listings":
                 body = self._read_json()
@@ -1870,6 +2313,24 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as e:
             log.exception("ошибка обработки POST %s", route)
             self._json({"error": str(e)[:200]}, 500)
+
+    def _post_delivery_setup(self):
+        """`POST /delivery/setup {root, user, password}` (1.9, #6442): шара выдачи и учётка от сервера. Пароль в ответ и
+        в журнал не попадает — только отпечаток."""
+        body = self._read_json()
+        if body is None:
+            return
+        if COPIER is None:
+            self._json({"error": "delivery disabled"}, 404)
+            return
+        try:
+            info = COPIER.configure(str(body.get("root") or ""), str(body.get("user") or ""),
+                                    str(body.get("password") or ""))
+        except ValueError as e:
+            self._json({"ok": False, "error": str(e)}, 409)
+            return
+        COPIER.probe_status(max_age=0)                       # проверка записи — в фоне, итог — в /health
+        self._json({"ok": True, **info})
 
     def _post_exec(self):
         """`POST /exec {cmd, shell?: cmd|powershell, cwd?, timeout?, approval}` — только при `exec = on`
@@ -2088,6 +2549,8 @@ class Handler(BaseHTTPRequestHandler):
         arg = lambda name: (q.get(name) or [""])[0].strip()            # noqa: E731
         force = arg("force") in ("1", "true", "yes")
         who = f"сервер {self.client_address[0]}"
+        # Дела, ради которых и обновляемся (7070): `for_jobs=K46768,K46790` в строке запроса или списком в теле.
+        for_jobs = [j for j in re.split(r"[\s,;]+", arg("for_jobs")) if JOB_ID_RE.match(j)]
 
         if route in ("/rlab/release", "/station/release"):
             data = self._read_body(rlab.MAX_ARCHIVE)
@@ -2106,12 +2569,12 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({"error": err}, 400)
                 return
             if arg("activate") in ("1", "true", "yes"):
-                st, err = RLAB.activate(item["ref"], by=who, force=force)
+                st, err, extra = activate_rlab(item["ref"], by=who, force=force, for_jobs=for_jobs)
                 if err:
                     self._json({"ok": True, "release": item, "activated": False, "error": err}, 409)
                     return
                 self._json({"ok": True, "release": item, "activated": True, "rlab": st,
-                            "stale": stale_note(f"переключение на {item['ref']}")})
+                            "stale": stale_note(f"переключение на {item['ref']}"), **extra})
                 return
             self._json({"ok": True, "release": item, "activated": False})
             return
@@ -2121,15 +2584,19 @@ class Handler(BaseHTTPRequestHandler):
             body = self._read_json()
             if body is None:
                 return
+        extra = {}
         if route == "/rlab/activate":
-            st, err = RLAB.activate(str(body.get("ref") or arg("ref")), by=who, force=force)
+            listed = body.get("for_jobs") if isinstance(body.get("for_jobs"), list) else []
+            for_jobs += [str(j) for j in listed if JOB_ID_RE.match(str(j)) and str(j) not in for_jobs]
+            st, err, extra = activate_rlab(str(body.get("ref") or arg("ref")), by=who, force=force,
+                                           for_jobs=for_jobs)
         else:
             st, err = RLAB.rollback(by=who, force=force)
         if err:
             self._json({"error": err}, 409)
             return
         what = f"переключение на {st.get('current')}" if route == "/rlab/activate" else f"откат на {st.get('current')}"
-        self._json({"ok": True, "rlab": st, "stale": stale_note(what)})
+        self._json({"ok": True, "rlab": st, "stale": stale_note(what), **extra})
 
     # ── корзина и удаление (1.5, ТЗ §3.2–3.4) ──
 

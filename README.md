@@ -119,6 +119,15 @@ openssl x509 -in station.crt -noout -fingerprint -sha256
 абсолютному с раскрытием симлинков и проверяется на принадлежность корню, так что
 `..\..\Windows\System32` и абсолютные пути мимо корней не работают.
 
+Исключение одно (1.16, задача 6028): папки задач PC-3000 на системном томе —
+`<Bin установки PC-3000>\<задача>\…` (Bin ищется так же, как для индекса `/disks`: реестр и
+`Program Files*\ACE Lab\*\Bin`) — открыты `/tree` и `/file` **только на чтение**. Задача — папка
+с номером заказа в начале имени, паспортом PC-3000 (`*.info` со Source/Destin) или `DSFStor.dsf`.
+Сам `Bin` (программа, её настройки и ключи), `!Profiles`, `!Tmp`, `Repository`, `Temp`, `Logs`,
+`Plugins` и весь прочий C: закрыты; ссылка из задачи наружу проверяется по настоящему пути.
+Запись, корзина и удаление сюда не ведут. Какие Bin открыты — `/health` → `pc3000_read`;
+закрыть — `pc3000_read = off` в `agent.ini`.
+
 Чего агент не умеет намеренно: удалять и запускать что-либо. Без `jobs_dir` он и не
 пишет: максимум, что даёт компрометация токена, — чтение файлов внутри корней.
 С `jobs_dir` добавляется запись — только в `jobs_dir/<job_id>/` и только своих файлов
@@ -131,22 +140,23 @@ openssl x509 -in station.crt -noout -fingerprint -sha256
 
 | Путь | Параметры | Ответ |
 |---|---|---|
-| `/health` | — | `{ok, name, version, commit, roots: [{path, exists}], jobs, exec, exec_approval, exec_result, exec_async, exec_max_timeout, tcp_keepalive, hands: {…}, rlab: {…}}` — `commit` из файла `REVISION` (пишет обновлятор); `exec_approval` = станция проверяет разрешение владельца, `hands` = есть ли «руки» (см. ниже) |
-| `/station` | `lines=50` (до 500) | `{agent_version, now, runner, volumes: [{letter, type, label, fs, total, free}], logs: [{name, size, mtime, tail}]}` — пульс исполнителя из `jobs_dir/_runner.json` (мёртв, если `at` старше трёх `poll_seconds`), тома, хвосты `*.log` из папки `logfile` |
+| `/health` | — | `{ok, name, version, commit, roots: [{path, exists}], pc3000_read: [Bin, чьи задачи открыты на чтение], jobs, exec, exec_approval, exec_result, exec_async, exec_max_timeout, tcp_keepalive, delivery_setup: {source, root, user, key_fp}, delivery_threads, delivery_probe, memory: {rss_mb, private_mb, peak_mb, pid, uptime_sec}, hands: {…}, rlab: {…}}` — `commit` из файла `REVISION` (пишет обновлятор); `exec_approval` = станция проверяет разрешение владельца, `hands` = есть ли «руки» (см. ниже); `pc3000_read` — 1.16, `delivery_*` — 1.11, `memory` — 1.10.4, `exec_result…tcp_keepalive` — 1.17 |
+| `/station` | `lines=50` (до 500) | `{agent_version, now, runner, memory: {…}, volumes: [{letter, type, label, fs, total, free}], logs: [{name, size, mtime, tail}]}` — пульс исполнителя из `jobs_dir/_runner.json` (мёртв, если `at` старше трёх `poll_seconds`), тома, хвосты `*.log` из папки `logfile` |
 | `/order-dir` | `num=45685` | `{found, path}` — свежая папка заказа внутри корней |
 | `/tree` | `path=H:\45685` | `{base, files: [{path, rel, size, mtime}], count, bytes, truncated}` |
 | `/file` | `path=H:\45685\1.mp4` | сам файл, потоком по 1 МБ |
 | `/screenshot` | — или `name=20261118-034412.png` | PNG: без `name` — свежий кадр помощника (`X-Screen-Age` — сколько секунд кадру; кадра нет или старше `screen_max_age_sec` — 409 с причиной), с `name` — кадр из ленты |
 | `/screenshots` | `since=<unix-время>` | `{enabled, interval_sec, latest: {ok, age_sec | error}, last_error, items: [{name, at, size}]}` — лента, свежие первыми |
 | `/disks` | `refresh=1` — пересобрать | индекс дисков (1.4): `{scanned_at, scanning, volumes, folders: [{path, name, volume, depth, order_nums, is_data, info: {model, fw, serial, port, destin, text}, images: [{kind, files, bytes, where}], subdirs}], errors}` |
-| `/delivery/copies[/<id>]` | — | выгрузки на шару: `{state: queued…copying…verifying…done|failed|interrupted, files_total, bytes_total, files_done, bytes_done, skipped, verify: {src_files, src_bytes, dst_files, dst_bytes, ok, mismatch}}` |
+| `/delivery/copies[/<id>]` | — | выгрузки на шару: `{state: queued…copying…verifying…done|failed|interrupted|cancelled, ref, files_total, bytes_total, files_done, bytes_done, skipped, bps, eta_sec, verify: {src_files, src_bytes, dst_files, dst_bytes, ok, mismatch}}`; `bps` — скорость по окну ~30 с, `eta_sec` — прогноз (1.11) |
 | `/folders/trash` | `state=trashed` | корзина станции (1.5): `{enabled, trash_name, items: [{id, src, dst, name, volume, order_ref, by, at, state: trashed\|restored\|purged\|gone, bytes_total, files_total, exists}]}` |
 
 С 1.5 у папок в `/disks` есть размер: `bytes_total`, `files_total`, `sized_at` (**не посчитано — `null`, а не
 ноль**) и `sizes: {enabled, busy, known, todo}` — какую папку считают прямо сейчас.
 
-Запись: `POST /jobs…` (задания, см. ниже), `POST /delivery/copy {src}` — копия папки из индекса в
-`delivery_root\<имя папки>` (1.4), и корзина (1.5): `POST /folders/trash {path, order_ref, from}`,
+Запись: `POST /jobs…` (задания, см. ниже), `POST /delivery/copy {src, ref?}` — копия папки из индекса в
+`delivery_root\<имя папки>` (1.4; `ref` — номер строки журнала сервера, 1.11), `POST /delivery/copies/<id>/cancel` — отмена
+копии (1.11), `POST /delivery/setup {root, user, password}` — шара выдачи и учётка от сервера (1.11; ответ без пароля), и корзина (1.5): `POST /folders/trash {path, order_ref, from}`,
 `POST /folders/delete {path, order_ref, from}` (без корзины), `POST /folders/restore {id}`,
 `POST /folders/purge {id}`. Отказ по запрету — 409 с текстом причины, его показывают человеку как есть.
 
@@ -253,6 +263,16 @@ Claude Code (session-id, папка, Remote Control) и окно Windows «Вы 
 (`task.info` — модель, прошивка, серийник; cp1251), образы (куски `img<LBA>.bin` + `Head.map`, `*.deff`,
 файл-образ). Чей это заказ, решает бэк — сличает с RO по номеру, серийнику, модели, названию клиента.
 
+**1.11 (задача 6442): штатная быстрая выгрузка.** Агент копирует несколько файлов сразу (`delivery_threads`, по умолчанию 8)
+кусками по 4 МиБ во временный `<имя>.lab_part` и только потом переименовывает файл и ставит ему время источника —
+оборванный файл не выглядит готовым; в записи копии — скорость (`bps`) и прогноз (`eta_sec`). Имя на шаре — в составной
+(NFC) форме Юникода. Отмена (`POST /delivery/copies/<id>/cancel`), обрыв и отказ убирают только свои временные файлы,
+данные клиента не удаляются нигде. Шару и учётку агенту присылает сервер (`POST /delivery/setup`), её не вписывают в
+`agent.ini`: присланное лежит в `delivery.json` рядом с `agent.ini`, главнее `delivery_*`, переживает перезапуск; пароль
+не отдаётся ни одной ручкой — `GET /health` показывает `delivery_setup: {source: server|ini|none, root, user, key_fp}`
+(отпечаток учётки для сверки сервером) и `delivery_probe` (может ли агент писать в шару из своей сессии). Кнопки
+«разрешить» этому пути не нужны: агент пишет только в шару выдачи и ничего не запускает.
+
 Выгрузка — копия папки из индекса на шару `delivery_root` под тем же именем, со сверкой числа файлов и байт.
 Источник не трогается, ничего не удаляется; уже лежащий файл того же размера и времени не копируется заново.
 Агент работает задачей планировщика S4U («без входа»): диск `Z:`, подключённый у пользователя, ему не виден,
@@ -265,6 +285,9 @@ Claude Code (session-id, папка, Remote Control) и окно Windows «Вы 
 кусков `img<LBA>.bin` раздувала агента до 8,7 ГБ, и проход обрывался по пределу времени, теряя тома). Дальше
 предела — `partial: true, entries_more_than` у образа и `entries_truncated` у папки, проход идёт дальше; полный
 объём такой папки считает размерный поток (тоже потоком). Корзина удаляет такие деревья пачками по 10 000.
+Сколько памяти занимает сам агент, видно в блоке `memory` у `/health` и `/station` (с 1.10.4, задача 5306): `rss_mb` —
+рабочий набор, `private_mb` — выделено процессом (Windows его под давлением не урезает), `peak_mb`, `pid`, `uptime_sec`.
+Сторож станции в Recovery Lab (`station/watch.py`) судит по большему из первых двух: от 1024 МБ — внимание, от 2048 — тревога.
 
 ```ini
 index = on                       ; off — не строить индекс (GET /disks → 404)
@@ -278,6 +301,7 @@ delivery_root = \\kompstation\web   ; пусто — выгрузка выклю
 delivery_user =                  ; учётка шары: агент — задача S4U («без входа»), сетевых учёток у неё нет
 delivery_password =              ; только локально, в agent.ini; агент делает net use сам
 delivery_fresh_min = 10          ; в папке менялись файлы позже — не копировать: выгрузку ещё пишут
+delivery_threads = 8             ; сколько файлов копировать одновременно (1.11)
 state_dir =                      ; где лежат datapool_index.json и delivery_copies.json (пусто — рядом с agent.py)
 sizes = on                       ; off — не считать размеры папок (1.5)
 size_pause_sec = 2               ; пауза между папками: на томах идёт снятие, счёт идёт по одной папке за раз
@@ -354,10 +378,10 @@ size_max_min = 30                ; предел на одну папку; упё
 
 | Метод, путь | Параметры | Что делает |
 |---|---|---|
-| `POST /rlab/release` | `ref=`, `sha256=`, `activate=1`, `force=1`; тело — zip `git archive` | разложить версию в `releases/<ref>`, проверить и (по `activate`) сделать текущей |
-| `POST /rlab/activate` | `{"ref": …}` | сделать лежащую версию текущей; прошлая остаётся рядом |
+| `POST /rlab/release` | `ref=`, `sha256=`, `activate=1`, `force=1`, `for_jobs=K1,K2` (1.18); тело — zip `git archive` | разложить версию в `releases/<ref>`, проверить и (по `activate`) сделать текущей |
+| `POST /rlab/activate` | `{"ref": …, "for_jobs": ["K1"]?}` | сделать лежащую версию текущей; прошлая остаётся рядом; `for_jobs` — обновление для этих дел (1.18) |
 | `POST /rlab/rollback` | — | вернуться на прошлую версию (повторный откат возвращает назад) |
-| `GET /rlab` | — | текущая и прошлая, что лежит рядом, чем занята станция (`busy`), зависшие отметки (`stale`), журнал выкаток |
+| `GET /rlab` | — | текущая и прошлая, что лежит рядом, чем занята станция (`busy`), наблюдатели (`watching`, 1.18), зависшие отметки (`stale`), последний проход сторожа (`watch_pass`), проверка после включения (`after_activate`), журнал выкаток |
 | `POST /station/release` | `ref=`, `sha256=`; тело — zip кода станции | только положить архив в `incoming`; ставит `station_update.py` |
 
 Проверка перед переключением: нужные файлы на месте, все `.py` компилируются, `listing.py --help`
@@ -383,6 +407,23 @@ size_max_min = 30                ; предел на одну папку; упё
 (в ответе `activate`/`rollback` — тоже `stale`). Саму отметку агент не трогает: что делать с делом, решает
 человек. Так было на LAB-VLAD 03–05.12.2026: K46691 (с 20.11) и K46749 (с 30.11) при живом исполнителе с
 `jobs_running: []` держали каждую выкатку, включали только через `force`.
+
+**Занята только наша работа (1.18, задача 7070).** Правило Виктора 17.12.2026 ~17:58: работа чужого софта
+(PC-3000, Data Extractor, Hard Disk Sentinel, R-Studio/DMDE) станцию занятой не делает, их окна выкатка не
+закрывает; занята — когда работает наш Recovery Lab, и то не всегда. Поэтому:
+
+- дело сессии станции (`op` из `WATCH_JOB_OPS` — `claude`) в работе — список `watching`, переключение не держит:
+  сессия смотрит, как читает PC-3000/DE, носитель не держит, её процесс переключение не обрывает;
+- помощник рук посреди заявки (`сейчас` = `{id, действие, с}` в `hands_dir\state.json`) — `busy`; дольше
+  `HANDS_DOING_STALE_SEC` (30 мин) — `stale`;
+- `for_jobs` — дела, ради которых обновляемся: их работа уходит в `restart`, после включения агент кладёт
+  делу `restart_release` (`{to, at, by}`), исполнитель Recovery Lab закрывает модуль и делает дело заново из
+  новой версии. Кроме `NO_RESTART_OPS` (`image`, `deliver`) — они держат всегда.
+
+После включения агент фоном ждёт прохода сторожа станции **из новой версии** (`_watch_pass.json` в папке
+журнала агента или папке дел) до `AFTER_CHECK_SEC` (10 мин). Сторож шёл до выкатки (проход свежее 15 мин) и не
+прошёл после — откат на прошлую (`rollback`, без `force`) и строка `check` в журнале версий; не шёл — проверять
+нечего, `no_watch`. Включили другую версию, пока ждали, — `superseded`. Итог — `GET /rlab` → `after_activate`.
 
 Построитель листинга берётся из текущей версии; `listing_tool` из `agent.ini` остаётся запасным
 путём (нет текущей — работаем как раньше). Чем строили, видно в `request.json` листинга (`tool`,
@@ -466,6 +507,13 @@ schtasks /Create /TN "lab_agent updater" /SC MINUTE /MO 5 /RU Lab2 /TR "\"C:\...
 **Доверие.** Станция выполняет любой код, попавший в `main` этого репозитория. Писать в `main` может только
 владелец: защита ветки и двухфакторный вход на GitHub. Выкладывает код в репозиторий
 `scripts/publish_lab_agent.py` из нашего `tools/lab_agent` — источник правды у нас, репозиторий — витрина.
+
+**Номер версии и сводка веток (1.19, задача 7666).** Ветки агента шли каждая своим номером от разных стволов и
+ждали слияния; 1.19 впервые ставит вместе выгрузку на шару (1.11, 6442), память агента (1.10.4, 5306), задачи
+PC-3000 в Bin (1.16, 6028), «занята» только нашей работой (1.18, 7070) и второй проход обновлятора (4803). Пометка
+«(1.18)» у ручки — номер ветки, на станции это есть с 1.19: смотреть `/health` → `version` не ниже 1.19 и блок
+`memory`. Подписанный релиз кода станции (4903) в 1.19 не сведён — решение №1181: ждёт публикатора подписи на
+сервере (#3824) и файла ключа на каждой станции.
 
 Задания — только при `jobs_dir` (иначе 404). Контракт и смысл — ТЗ
 `SaaS-Ai-SC/docs/TASK/active/TZ_lab_station_logical_recovery_2026-11-17.md` §5, §5а.

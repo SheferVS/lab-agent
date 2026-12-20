@@ -43,7 +43,8 @@ def station(tmp_path, monkeypatch):
     jobs.mkdir()
     was = dict(agent.CONFIG)
     agent.CONFIG.clear()
-    agent.CONFIG.update(token=TOKEN, jobs_dir=str(jobs), data_roots=str(tmp_path))
+    agent.CONFIG.update(token=TOKEN, jobs_dir=str(jobs), data_roots=str(tmp_path),
+                        hands_dir=str(tmp_path / "hands"))
     monkeypatch.setattr(agent, "LISTINGS", None)
     monkeypatch.setattr(agent, "RLAB", None)
     yield jobs
@@ -111,7 +112,7 @@ def test_мёртвый_пульс_без_дел_pid_не_проверяется
 def test_ожидание_выбора_клиента_не_занятость_и_не_зависание(station):
     job(station, "K1", "waiting_selection", time.time() - 30 * 24 * HOUR)
     job(station, "K2", "waiting_answer", time.time() - 60)
-    assert agent.station_load() == {"busy": [], "stale": []}
+    assert agent.station_load() == {"busy": [], "watching": [], "stale": [], "restart": []}
 
 
 # ── граница ТЗ 4688: живая работа держит ──
@@ -162,7 +163,7 @@ def test_jobs_running_не_список_не_разбирается_по_бук�
     data = json.loads((station / "_runner.json").read_text(encoding="utf-8"))
     data.update(jobs_running="K1")
     (station / "_runner.json").write_text(json.dumps(data), encoding="utf-8")
-    assert agent.station_load() == {"busy": [], "stale": []}
+    assert agent.station_load() == {"busy": [], "watching": [], "stale": [], "restart": []}
 
 
 def test_файл_исполнителя_занят_записью_значит_пишут_сейчас(station, monkeypatch):
@@ -223,7 +224,7 @@ def test_идущий_листинг_держит(station, monkeypatch):
 
 def test_без_папки_дел_только_листинги(station):
     agent.CONFIG["jobs_dir"] = ""
-    assert agent.station_load() == {"busy": [], "stale": []}
+    assert agent.station_load() == {"busy": [], "watching": [], "stale": [], "restart": []}
 
 
 # ── проверка процесса исполнителя — по-настоящему, через Windows ──

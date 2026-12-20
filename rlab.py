@@ -361,14 +361,22 @@ class Releases:
 
     # ── переключение и откат ──
 
-    def activate(self, ref: str, by: str = "", force: bool = False) -> tuple[dict | None, str | None]:
+    def _busy(self, for_jobs=()) -> list:
+        """Чем станция занята. `for_jobs` — дела, ради которых обновляемся (7070): их работа переключение не
+        держит, если её можно закрыть и открыть заново (решает `busy_fn` агента)."""
+        if not self.busy_fn:
+            return []
+        return list(self.busy_fn(for_jobs=tuple(for_jobs)) if for_jobs else self.busy_fn())
+
+    def activate(self, ref: str, by: str = "", force: bool = False,
+                 for_jobs=()) -> tuple[dict | None, str | None]:
         """Сделать версию текущей. Прошлая остаётся рядом — ею и откатываются."""
         d = self.path_of(ref)
         if d is None:
             return None, f"версии {ref} на станции нет"
         if not force and not (self.passport(ref).get("verify") or {}).get("ok"):
             return None, f"версия {ref} не прошла проверку — переключаться на неё нельзя"
-        busy = list(self.busy_fn() if self.busy_fn else [])
+        busy = self._busy(for_jobs)
         if busy and not force:
             # Граница из ТЗ: пока станция читает носитель клиента, версию под ней не меняем.
             return None, "станция занята (" + "; ".join(busy)[:200] + ") — переключение после окончания"
@@ -389,7 +397,7 @@ class Releases:
             return None, "прошлой версии нет — откатываться не на что"
         if self.path_of(prev) is None:
             return None, f"папки прошлой версии {prev} на станции нет"
-        busy = list(self.busy_fn() if self.busy_fn else [])
+        busy = self._busy()
         if busy and not force:
             return None, "станция занята (" + "; ".join(busy)[:200] + ") — откат после окончания"
         with self.lock:

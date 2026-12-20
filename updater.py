@@ -175,11 +175,14 @@ def run_once(cfg: dict, up: dict, *, check_only: bool = False) -> str:
         save_state(st)
         return st["last_error"]
     current = (HERE / "REVISION").read_text(encoding="utf-8").strip() if (HERE / "REVISION").exists() else ""
-    # Прежний обновлятор ставит только свой список файлов: новый файл (datapool.py в 1.4) приезжает вторым
-    # проходом уже нового обновлятора — та же версия, но файла нет → ставим её заново. Один раз на версию
-    # (`healed`): если файла нет и в самом релизе, переустановка каждые 5 минут перезапускала бы агента.
+    # Прежний обновлятор ставит только свой список файлов: новый файл (datapool.py в 1.4, rlab.py и
+    # station_update.py в 1.7) приезжает вторым проходом уже нового обновлятора — та же версия, но файла нет →
+    # ставим её заново. Один раз на (версию, набор недостающих файлов) — `healed_for`: если файла нет и в самом
+    # релизе, переустановка каждые 5 минут перезапускала бы агента. Метку пишет только сам лечебный расчёт ниже
+    # (после установки смотрим, что так и не приехало); прежний ключ `healed` (его писал каждый установщик
+    # «версия стоит») не читаем — иначе он глушит лечение именно в переходе «старый FILES → новый FILES» (4803).
     missing = [f for f in FILES if not (HERE / f).exists()]
-    if sha == current and missing and st.get("healed") != sha:
+    if sha == current and missing and st.get("healed_for") != {"sha": sha, "missing": missing}:
         current = ""
         log.info("стоит %s, но нет %s — ставлю версию заново", sha[:12], ", ".join(missing))
     if sha == current:
@@ -229,7 +232,13 @@ def run_once(cfg: dict, up: dict, *, check_only: bool = False) -> str:
         st.setdefault("history", []).append({"at": st["last_check"], "sha": sha, "result": "rolled_back", "error": str(e)})
         save_state(st)
         return st["last_error"]
-    st.update(current=sha, last_error=None, installed_at=st["last_check"], version=h.get("version"), healed=sha)
+    st.update(current=sha, last_error=None, installed_at=st["last_check"], version=h.get("version"))
+    st.pop("healed", None)                                # устаревший ключ прежних версий: см. выше
+    still = [f for f in FILES if not (HERE / f).exists()]
+    if still:                                             # нет и в самом релизе — второй раз его не ждём
+        st["healed_for"] = {"sha": sha, "missing": still}
+    else:
+        st.pop("healed_for", None)
     st.setdefault("history", []).append({"at": st["last_check"], "sha": sha, "result": "installed",
                                          "version": h.get("version")})
     save_state(st)
