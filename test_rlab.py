@@ -150,6 +150,168 @@ def test_уборка_не_трогает_текущую_прошлую_и_св�
     assert rel.path_of(refs[0]) is not None and rel.path_of(refs[1]) is not None, \
         "текущую и прошлую не удаляем, даже если они самые старые"
     assert rel.rollback()[1] is None, "после уборки откат по-прежнему возможен"
+    assert not list(rel.releases_dir.glob(rlab.TRASH_PREFIX + "*")), "корзина после уборки пустая"
+    assert [j for j in rel.tail() if j["action"] == "prune"][-1]["detail"] == "удалены: ref0002"
+
+
+# ── Уборка не портит занятую версию (8674). LAB-VLAD 24.12 (#7987): rmtree стёр паспорт и файлы 5f83ebe632f5 и
+# оборвался на занятом — обломок, откат «не прошла проверку», в журнале ни строки. К46855 (№514/№519): копия
+# выдачи шла отвязанным python из releases\<sha> не текущей и не прошлой — busy_fn её не видит.
+
+def _five_old(tmp_path, **kw):
+    """Пять старых версий, keep=2, текущая ref0001, прошлая ref0000 → уборке достаётся одна ref0002."""
+    rel = rlab.Releases(tmp_path / "rlab", keep=2, **kw)
+    refs = ["ref%04d" % i for i in range(5)]
+    for ref in refs:
+        assert rel.receive(ref, make_zip(release_files()))[1] is None
+    assert rel.activate(refs[0])[1] is None and rel.activate(refs[1])[1] is None
+    for i, ref in enumerate(refs):
+        os.utime(rel.path_of(ref), (1000 * (i + 1), 1000 * (i + 1)))
+    return rel
+
+
+def _whole(rel, ref):
+    """Версия цела: паспорт на месте, проверка в нём пройдена, файлы на месте, откатиться на неё можно."""
+    d = rel.path_of(ref)
+    assert d is not None, f"папки {ref} нет"
+    assert rel.passport(ref).get("verify", {}).get("ok"), f"паспорт {ref} стёрт или пуст"
+    assert all((d / Path(r)).is_file() for r in rlab.REQUIRED), f"файлы {ref} стёрты"
+    item = [r for r in rel.list() if r["ref"] == ref][0]
+    assert item["verified"] and item["files"], item
+
+
+def _prune_lines(rel):
+    return [j for j in rel.tail() if j["action"] == "prune"]
+
+
+def test_уборка_не_трогает_версию_из_которой_живёт_процесс(tmp_path):
+    root = tmp_path / "rlab"
+    copy = (4242, r'C:\Python312\python.exe "%s\releases\ref0002\station\deliver_copy.py" --dst F:\CM_Lab' % root)
+    other = (77, r"C:\Windows\System32\svchost.exe C:\Windows\System32\svchost.exe -k netsvcs")
+    rel = _five_old(tmp_path, procs_fn=lambda: [other, copy])
+
+    assert rel.prune() == []
+    _whole(rel, "ref0002")
+    line = _prune_lines(rel)[-1]
+    assert line["ok"] is False and line["ref"] == "ref0002" and "занята pid 4242" in line["detail"], line
+    assert line["pids"] == [4242]
+
+
+def test_уборка_удаляет_старую_версию_когда_процесс_живёт_из_соседней(tmp_path):
+    rel = _five_old(tmp_path, procs_fn=lambda: [(5, r"python releases\ref00021\station\deliver_copy.py")])
+    assert rel.prune() == ["ref0002"], "ref00021 — другая версия, ref0002 не занята"
+    assert rel.path_of("ref0002") is None
+
+
+def test_процессы_не_прочитаны_уборка_ничего_не_удаляет(tmp_path):
+    rel = _five_old(tmp_path, procs_fn=lambda: None)
+    assert rel.prune() == []
+    _whole(rel, "ref0002")
+    line = _prune_lines(rel)[-1]
+    assert line["ok"] is False and "не прочитаны" in line["detail"] and "ref0002" in line["detail"], line
+
+
+def test_папку_нельзя_переименовать_версия_остаётся_целой(tmp_path, monkeypatch):
+    """Прежде rmtree успевал стереть паспорт и половину файлов, а потом падал на занятом. Теперь первый ход —
+    переименование: отказал — не стёрто ничего."""
+    rel = _five_old(tmp_path, procs_fn=list)
+    real = Path.rename
+
+    def busy_rename(self, target):
+        if self.name == "ref0002":
+            raise PermissionError(32, "Процесс не может получить доступ к файлу", str(self))
+        return real(self, target)
+
+    monkeypatch.setattr(Path, "rename", busy_rename)
+    removed = []
+    monkeypatch.setattr(rlab.shutil, "rmtree", lambda p, *a, **k: removed.append(Path(p).name))
+    assert rel.prune() == []
+    _whole(rel, "ref0002")
+    assert "ref0002" not in removed, "по папке версии rmtree больше не ходит"
+    line = _prune_lines(rel)[-1]
+    assert line["ok"] is False and line["ref"] == "ref0002" and "переименовать нельзя" in line["detail"], line
+
+
+@pytest.mark.skipif(os.name != "nt", reason="замок открытого файла — поведение Windows")
+def test_открытый_файл_в_версии_уборка_её_не_портит(tmp_path):
+    """То же на настоящем замке Windows: файл версии открыт без права удаления (как журнал, который пишет процесс
+    из этой версии). Старый rmtree стирал всё вокруг него и release.json — этот тест на старом коде красный."""
+    rel = _five_old(tmp_path, procs_fn=list)
+    held = rel.path_of("ref0002") / "modules" / "listing" / "listing.py"
+    with open(held, "rb"):
+        assert rel.prune() == []
+    _whole(rel, "ref0002")
+    assert _prune_lines(rel)[-1]["ok"] is False
+
+
+def test_обломок_корзины_добивает_следующая_уборка(tmp_path, monkeypatch):
+    rel = _five_old(tmp_path, procs_fn=list)
+    real = rlab.shutil.rmtree
+    calls = []
+
+    def flaky(p, *a, **k):
+        calls.append(Path(p).name)
+        if len(calls) == 1:
+            raise PermissionError(32, "занято", str(p))
+        return real(p, *a, **k)
+
+    monkeypatch.setattr(rlab.shutil, "rmtree", flaky)
+    assert rel.prune() == ["ref0002"], "из списка версий ушла — переименована в корзину"
+    assert rel.path_of("ref0002") is None and "ref0002" not in [r["ref"] for r in rel.list()]
+    assert (rel.releases_dir / (rlab.TRASH_PREFIX + "ref0002")).is_dir()
+    assert "удалён не весь" in _prune_lines(rel)[-1]["detail"]
+    rel.prune()
+    assert not list(rel.releases_dir.glob(rlab.TRASH_PREFIX + "*")), "обломок добит второй уборкой"
+
+
+def test_повторный_приём_той_же_версии_не_перекладывает_занятую(tmp_path):
+    """`--ref <sha> --no-activate` поверх лежащей — так чинили обломок 5f83ebe (#7987). Если из неё сейчас идёт
+    копия, прежде её файлы стирались подряд: целую оставляем, обломок не трогаем — отказ с причиной."""
+    procs = []
+    rel = rlab.Releases(tmp_path / "rlab", procs_fn=lambda: procs)
+    data = make_zip(release_files())
+    assert rel.receive("6666ffff", data)[1] is None
+    marker = rel.path_of("6666ffff") / "журнал-копии.txt"
+    marker.write_text("копия идёт", encoding="utf-8")
+    procs.append((514, r"python.exe C:\lab\rlab\releases\6666ffff\station\deliver_copy.py --src I:\46855_data"))
+
+    item, err = rel.receive("6666ffff", data)
+    assert err is None and item["existed"] and "pid 514" in item["busy"], (item, err)
+    assert marker.is_file(), "целую занятую версию повторный приём не перекладывает"
+
+    (rel.path_of("6666ffff") / "release.json").unlink()          # обломок: паспорта нет
+    item, err = rel.receive("6666ffff", data)
+    assert item is None and "pid 514" in err and marker.is_file()
+
+    procs.clear()                                                # копия кончилась — переложить можно
+    item, err = rel.receive("6666ffff", data)
+    assert err is None and item["verify"]["ok"] and not marker.is_file()
+    _whole(rel, "6666ffff")
+    assert not list(rel.releases_dir.glob(rlab.TRASH_PREFIX + "*"))
+
+
+@pytest.mark.parametrize("text, hit", [
+    (r'"C:\lab\rlab\releases\c1334acceca2\station\deliver_copy.py"', True),
+    (r"python.exe releases\C1334ACCECA2\station\deliver_copy.py --src I:\46855_data", True),
+    ("C:/lab/rlab/releases/c1334acceca2/modules/extract/extract.py", True),
+    (r"C:\lab\rlab\releases\c1334acceca2", True),
+    (r"C:\lab\rlab\releases\c1334acceca2x\station\deliver_copy.py", False),
+    (r"C:\lab\rlab\myreleases\c1334acceca2\x.py", False),
+    (r"I:\46855_run\deliver_copy.py c1334acceca2", False),
+])
+def test_кто_живёт_из_папки_версии(text, hit):
+    assert (rlab.release_users("c1334acceca2", [(9, text)]) == [9]) is hit
+
+
+@pytest.mark.skipif(os.name != "nt", reason="опрос процессов — Windows")
+def test_опрос_процессов_видит_свой_процесс(monkeypatch):
+    """Настоящий PowerShell этой машины: в выводе есть этот pytest с путём своего python. Ловит кавычки
+    команды и кодировку вывода — на подмене их не видно."""
+    monkeypatch.setattr(rlab, "PROC_SCAN", True)
+    procs = rlab.station_processes()
+    assert procs, "опрос не ответил"
+    mine = dict(procs).get(os.getpid(), "")
+    assert os.path.basename(sys.executable).lower() in mine.lower(), mine
 
 
 def test_исполнитель_из_версии_поднимается_без_текущей_папки_в_sys_path(tmp_path, monkeypatch):

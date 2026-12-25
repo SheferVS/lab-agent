@@ -63,6 +63,54 @@ LISTING_TOOL = "modules/listing/listing.py"
 SMOKE_TIMEOUT = 120                     # сек на `listing.py --help`
 PRUNE_MIN_AGE = 3600                    # моложе часа не удаляем: по версии может идти листинг
 JOURNAL_TAIL = 50
+TRASH_PREFIX = ".trash-"                # версия на удаление: сначала переименование, потом rmtree (8674)
+PROC_SCAN = True                        # тесты выключают: процессы машины — не их фикстура
+PROC_SCAN_TIMEOUT = 60
+
+# Процессы станции для уборки версий (8674): номер, путь exe, командная строка — всех процессов, не только
+# python: копию выдачи запускают и через `cmd /c`, и `Start-Process`. Get-CimInstance — с PowerShell 3 (LAB-2 —
+# Windows 8.1, PowerShell 4), Get-WmiObject — запасной; вывод в UTF-8 — пути бывают кириллицей. Тот же приём,
+# что в Recovery Lab `station/job.py`: файлы станции и Recovery Lab обновляются порознь, общего кода у них нет.
+_PS_PROCESSES = (
+    "[Console]::OutputEncoding = [Text.Encoding]::UTF8; "
+    "try { $p = Get-CimInstance Win32_Process -ErrorAction Stop } "
+    "catch { $p = Get-WmiObject Win32_Process -ErrorAction Stop }; "
+    "$p | ForEach-Object { \"{0}`t{1}`t{2}\" -f $_.ProcessId, $_.ExecutablePath, $_.CommandLine }")
+
+
+def station_processes() -> list[tuple[int, str]] | None:
+    """Процессы машины как (номер, «путь exe + командная строка»). None — опрос не ответил: это не «никого нет»,
+    и уборка тогда не удаляет ничего. Не Windows (тесты, разработка) — пустой список: станций там нет.
+
+    Видны процессы своей учётки; у чужих без прав администратора путь и строка пустые — их версии уборка не
+    увидит. Задания станции (агент, exec, копия выдачи) идут под учёткой агента."""
+    if not PROC_SCAN or os.name != "nt":
+        return []
+    cmd = ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", _PS_PROCESSES]
+    try:
+        r = subprocess.run(cmd, capture_output=True, timeout=PROC_SCAN_TIMEOUT, stdin=subprocess.DEVNULL,
+                           creationflags=NO_WINDOW)
+    except (OSError, subprocess.SubprocessError) as e:
+        log.warning("процессы станции не прочитаны: %s", e)
+        return None
+    if r.returncode != 0:
+        log.warning("процессы станции не прочитаны: код %s %s", r.returncode,
+                    (r.stderr or b"").decode("utf-8", "replace").strip()[-200:])
+        return None
+    out = []
+    for line in r.stdout.decode("utf-8", "replace").splitlines():
+        pid, _, rest = line.lstrip("\ufeff").partition("\t")
+        if pid.strip().isdigit():
+            out.append((int(pid), rest.replace("\t", " ")))
+    return out or None          # пустой ответ на живой Windows — опрос сломался, а не процессов нет
+
+
+def release_users(name: str, procs) -> list[int]:
+    """Номера процессов, которые живут из папки версии `name`: `releases\\<name>\\…` в пути exe или командной
+    строке (абсолютным путём или от корня станции, любой регистр и слеш). Чужой корень с той же меткой тоже
+    считается — лишняя оставленная версия дешевле стёртой из-под копии клиента."""
+    pat = re.compile(r"(?:^|[\\/\"'\s=])releases[\\/]+" + re.escape(name) + r"(?=$|[\\/\"'\s])", re.IGNORECASE)
+    return sorted({pid for pid, text in procs or () if pat.search(text or "")})
 
 
 def now_iso() -> str:
@@ -149,11 +197,12 @@ def safe_members(z: zipfile.ZipFile) -> tuple[list[tuple[zipfile.ZipInfo, str]],
 class Releases:
     """Версии Recovery Lab на станции. Потокобезопасно: ручки агента приходят из разных потоков."""
 
-    def __init__(self, root, keep: int = 3, python: str | None = None, busy_fn=None):
+    def __init__(self, root, keep: int = 3, python: str | None = None, busy_fn=None, procs_fn=None):
         self.root = Path(root)
         self.keep = max(2, int(keep))              # меньше двух нельзя: прошлая нужна для отката
         self.python = python or console_python()
         self.busy_fn = busy_fn                     # () -> list[str] чем станция занята (идёт листинг)
+        self.procs_fn = procs_fn or station_processes   # () -> [(pid, текст)] | None — для уборки (8674)
         self.releases_dir = self.root / "releases"
         self.incoming_dir = self.root / "incoming"
         self.pointer = self.root / "current.json"
@@ -277,7 +326,23 @@ class Releases:
                     # листинг, а «половина файлов новая, половина старая» хуже любой старой версии.
                     # Нужно переложить ту же метку — сначала откат (`POST /rlab/rollback`).
                     return dict(self.passport(ref), ref=ref, existed=True), None
-                shutil.rmtree(exists, ignore_errors=True)
+                # Та же метка поверх лежащей (так чинят обломок, #8674): из неё может жить процесс — копия
+                # выдачи, выгрузка. Занятую не перекладываем: целую оставляем как есть, обломок — отказ.
+                procs = self.procs_fn()
+                pids = release_users(ref, procs)
+                if procs is None or pids:
+                    why = "процессы станции не прочитаны" if procs is None else \
+                        "занята pid " + ", ".join(map(str, pids[:5]))
+                    if (self.passport(ref).get("verify") or {}).get("ok"):
+                        self.say("receive", True, ref, f"уже лежит, {why} — не перекладываю", by)
+                        return dict(self.passport(ref), ref=ref, existed=True, busy=why), None
+                    self.say("receive", False, ref, f"лежит непроверенной, {why} — переложить после окончания", by)
+                    return None, f"версия {ref}: {why} — переложить после окончания"
+                trash, err = self._to_trash(exists)
+                if err:
+                    self.say("receive", False, ref, f"прежняя папка занята, переименовать нельзя: {err}", by)
+                    return None, f"прежняя папка версии {ref} занята ({err}) — переложить после окончания"
+                shutil.rmtree(trash, ignore_errors=True)       # остаток добьёт уборка
             tmp = self.releases_dir / f".tmp-{ref}"
             shutil.rmtree(tmp, ignore_errors=True)
             try:
@@ -411,26 +476,66 @@ class Releases:
         tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
         tmp.replace(self.pointer)
 
+    def _to_trash(self, d: Path) -> tuple[Path | None, str | None]:
+        """Папку версии — в `.trash-<ref>` одним ходом (8674). Занятую (открытый файл, рабочая папка процесса)
+        Windows переименовать не даёт — тогда не тронуто ничего, и вернётся причина."""
+        trash = self.releases_dir / (TRASH_PREFIX + d.name)
+        n = 1
+        while trash.exists():
+            n += 1
+            trash = self.releases_dir / f"{TRASH_PREFIX}{d.name}-{n}"
+        try:
+            d.rename(trash)
+        except OSError as e:
+            return None, str(e)
+        return trash, None
+
     def prune(self) -> list[str]:
         """Старые версии: держим текущую, прошлую и `keep` самых свежих. Моложе часа не трогаем —
-        по такой версии может идти листинг."""
+        по такой версии может идти листинг.
+
+        Занятую версию не трогаем вовсе (8674). Раньше было `shutil.rmtree` по живой папке: на LAB-VLAD
+        24.12 (#7987) он стёр паспорт и файлы 5f83ebe632f5 и оборвался на занятом — осталась папка-обломок,
+        откат на неё — «не прошла проверку», в журнале станции ни строки. Теперь по порядку:
+        1) процессы станции: версия, из папки которой живёт процесс (путь exe или командная строка — копия
+           выдачи К46855 шла из `releases\\<sha>` не текущей и не прошлой, №514/№519), остаётся целой;
+           опрос не ответил — не удаляем ничего;
+        2) переименование в `.trash-<ref>` одним ходом: папку с рабочей папкой процесса или открытым файлом
+           Windows переименовать не даст — версия остаётся целой вместе с паспортом;
+        3) удаление корзины; обломок, который не удалился, добивает следующая уборка (версией он уже не числится).
+        Каждая неудача — строкой `prune ok=false` в журнал станции."""
         keepset = {self.current_ref(), self.prev_ref()}
         dirs = [d for d in self.releases_dir.iterdir() if d.is_dir() and not d.name.startswith(".")]
         dirs.sort(key=lambda x: x.stat().st_mtime, reverse=True)
+        now = time.time()
+        old = [d for d in dirs[self.keep:] if d.name not in keepset and now - d.stat().st_mtime >= PRUNE_MIN_AGE]
         gone = []
-        for d in dirs[self.keep:]:
-            if d.name in keepset or time.time() - d.stat().st_mtime < PRUNE_MIN_AGE:
+        procs = self.procs_fn() if old else []
+        if procs is None:
+            self.say("prune", False, "", "процессы станции не прочитаны — уборка отложена, не удалено: "
+                     + ", ".join(d.name for d in old))
+            old = []
+        for d in old:
+            pids = release_users(d.name, procs)
+            if pids:
+                self.say("prune", False, d.name, f"оставлена {d.name} — занята pid "
+                         + ", ".join(map(str, pids[:5])) + (" …" if len(pids) > 5 else ""), pids=pids[:20])
                 continue
+            _, err = self._to_trash(d)
+            if err:
+                self.say("prune", False, d.name, f"оставлена {d.name} целой — папка занята, переименовать нельзя: {err}")
+                continue
+            gone.append(d.name)
+        if gone:
+            self.say("prune", True, "", "удалены: " + ", ".join(gone))
+        for t in sorted(self.releases_dir.glob(TRASH_PREFIX + "*")):
             try:
-                shutil.rmtree(d)
-                gone.append(d.name)
-            except OSError as e:                 # версия занята работающим построителем — оставляем
-                log.info("версия %s не удалена (%s)", d.name, e)
+                shutil.rmtree(t)
+            except OSError as e:
+                self.say("prune", False, "", f"обломок {t.name} удалён не весь ({e}) — добьёт следующая уборка")
         for d in list(self.releases_dir.glob(".bad-*")) + list(self.releases_dir.glob(".tmp-*")):
             if time.time() - d.stat().st_mtime > PRUNE_MIN_AGE:
                 shutil.rmtree(d, ignore_errors=True)
-        if gone:
-            self.say("prune", True, "", "удалены: " + ", ".join(gone))
         return gone
 
 
