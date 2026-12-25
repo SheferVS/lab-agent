@@ -145,6 +145,20 @@ PC-3000/DE) — списком `watching`, переключение не дер�
 консольные запуски с 1.17.1. Подписанный релиз кода станции (4903, «1.12») НЕ сведён — решение №1181 (19.12): он
 закрывает станции обновления, пока на каждой нет файла ключа, а у сервера — публикатора подписи (#3824); сводится
 отдельно после них. Остаток 5044 («1.12») уже в стволе как 1.15.
+
+1.19.1 (задача 6896, 21.12.2026) — вход Claude станции в `/health`: блок `hands` отдаёт `claude_auth` — итог сторожа
+входа Recovery Lab (`station/claude_auth.py`) из отметки помощника рук (`вход-claude` в state.json): ок / истёк /
+лимит / нет / не проверен, когда проверено и что сделать человеку. 16.12 вход станции истёк, и узнали об этом только
+по упавшему заданию сессии. Старый помощник поля не пишет — `None`. Токена в блоке нет.
+
+1.20 (задача 7262, 20.12.2026) — долгая команда сервера не обрывается перезапуском самого агента. С 1.17 команда идёт
+в потоке агента до 12 ч, сервер опрашивает итог по номеру (ворота — #7103). Но обновлятор ставил новую версию агента и
+перезапускал его сразу, а «занята» (`station_load`) идущих команд не видела — переключение версии Recovery Lab тоже
+их не ждало: многочасовая выгрузка (№129, К46768 — 24 мин; №140, №141 — тот же день) кончалась бы итогом `lost`, и
+снова нужна новая заявка и новое «да» Виктора. Теперь агент помнит идущие `/exec` (`exec_running`): они держат
+«занята» и видны в `/health` (`exec_running`, `restart_hold` — что оборвёт перезапуск агента: команды сервера и
+нажатие рук), обновлятор при непустом `restart_hold` откладывает установку (не дольше UPDATE_HOLD_MAX_SEC), а
+`GET /exec/<номер>` у идущей команды отдаёт, сколько она идёт и до какого времени её предел.
 """
 
 import argparse
@@ -189,7 +203,7 @@ LOG_TAIL_BYTES = 256 * 1024
 MAX_LOG_LINES = 500
 _APPEND_LOCK = threading.Lock()
 
-VERSION = "1.19"  # 1.17.1 + сводка 7666: память 1.10.4 (5306), выгрузка на шару 1.11 (6442), updater healed (4803), задачи PC-3000 в Bin 1.16 (6028), «занята» только нашей работой 1.18 (7070); 4903 — ждёт #3824; 1.17.1 — без окна (7642), 1.17 — 6943
+VERSION = "1.20"  # 1.20 — идущая команда сервера держит перезапуск и «занята» (7262); 1.19.1 — вход Claude станции в /health (6896); 1.19 = 1.17.1 + сводка 7666: память 1.10.4 (5306), выгрузка на шару 1.11 (6442), updater healed (4803), задачи PC-3000 в Bin 1.16 (6028), «занята» только нашей работой 1.18 (7070); 4903 — ждёт #3824; 1.17.1 — без окна (7642), 1.17 — 6943
 
 DELIVERY_SETUP_FILE = "delivery.json"       # шара и учётка выдачи от сервера (1.11, #6442)
 
@@ -241,6 +255,10 @@ EXEC_ASYNC_MAX_TIMEOUT = 12 * 3600        # сек; предел команды,
 TCP_KEEPALIVE_IDLE_MS = 60_000            # первая проба после минуты тишины, дальше — раз в 10 с
 TCP_KEEPALIVE_INTERVAL_MS = 10_000
 _EXEC_RESULTS_LOCK = threading.Lock()
+# 1.20 (#7262): идущие сейчас `/exec` этого процесса агента — номер → {t0, timeout, mode, request_id}. Только в памяти:
+# после перезапуска агента команд у него нет (их потоки умерли вместе с ним), а файл итога скажет `lost`.
+_EXEC_RUNNING: dict[str, dict] = {}
+_EXEC_RUNNING_LOCK = threading.Lock()
 
 
 def tcp_keepalive(sock, idle_ms: int = TCP_KEEPALIVE_IDLE_MS, interval_ms: int = TCP_KEEPALIVE_INTERVAL_MS) -> bool:
@@ -336,21 +354,66 @@ def exec_run_recorded(appr: dict, cmd: str, shell: str, cwd: str | None, timeout
     base = {"nonce": nonce, "request_id": appr.get("request_id"), "by": appr.get("by"),
             "fingerprint": appr.get("fingerprint"), "shell": shell, "cwd": cwd, "timeout": timeout, "mode": mode,
             "agent_pid": os.getpid(), "agent_version": VERSION, "started": _utc_iso(), "state": "running"}
+    key = nonce or f"без номера {id(base)}"
+    with _EXEC_RUNNING_LOCK:
+        _EXEC_RUNNING[key] = {"nonce": nonce, "t0": time.time(), "timeout": int(timeout), "mode": mode,
+                              "request_id": appr.get("request_id")}
     try:
-        exec_result_write(nonce, base)
-    except OSError as e:                   # журнал итогов — помощь, а не условие: команда идёт и без него
-        log.warning("итог команды %s не записан на старте: %s", nonce, e)
-    try:
-        res = run_command(cmd, shell=shell, cwd=cwd, timeout=timeout)
-        rec = {**base, **res, "state": "done", "finished": _utc_iso()}
-    except Exception as e:
-        rec = {**base, "state": "failed", "error": f"{type(e).__name__}: {e}"[:400], "finished": _utc_iso()}
+        try:
+            exec_result_write(nonce, base)
+        except OSError as e:               # журнал итогов — помощь, а не условие: команда идёт и без него
+            log.warning("итог команды %s не записан на старте: %s", nonce, e)
+        try:
+            res = run_command(cmd, shell=shell, cwd=cwd, timeout=timeout)
+            rec = {**base, **res, "state": "done", "finished": _utc_iso()}
+        except Exception as e:
+            rec = {**base, "state": "failed", "error": f"{type(e).__name__}: {e}"[:400], "finished": _utc_iso()}
+    finally:
+        with _EXEC_RUNNING_LOCK:
+            _EXEC_RUNNING.pop(key, None)
     try:
         exec_result_write(nonce, rec)
         exec_results_prune()
     except OSError as e:
         log.warning("итог команды %s не записан: %s", nonce, e)
     return rec
+
+
+def exec_running(now: float | None = None) -> list[dict]:
+    """Идущие сейчас команды сервера (1.20, #7262), старшая первой: номер, заявка, как идёт (sync/async), сколько
+    секунд идёт, предел и время, к которому агент её снимет сам (`run_command` — taskkill по пределу)."""
+    now = time.time() if now is None else now
+    with _EXEC_RUNNING_LOCK:
+        items = sorted(_EXEC_RUNNING.values(), key=lambda it: it["t0"])
+    return [{"nonce": it["nonce"], "request_id": it.get("request_id"), "mode": it.get("mode"),
+             "running_sec": max(0, int(now - it["t0"])), "timeout": it["timeout"],
+             "deadline": _utc_iso(it["t0"] + it["timeout"])} for it in items]
+
+
+def exec_load(now: float, busy: list) -> None:
+    """Команда сервера посреди выполнения — наша работа (7262): одно «да» Виктора на многочасовую выгрузку не должно
+    кончаться итогом `lost` из-за перезапуска агента или смены версии. Держит недолго по построению — агент снимает
+    команду по её пределу сам (до EXEC_ASYNC_MAX_TIMEOUT), поэтому `stale` у неё не бывает."""
+    for it in exec_running(now):
+        busy.append(f"идёт команда сервера (заявка {it['request_id'] or '?'}, {it['mode']}) "
+                    f"{it['running_sec'] // 60} мин из {it['timeout'] // 60}, предел до {it['deadline']}")
+
+
+def restart_hold(now: float | None = None) -> list[str]:
+    """Что оборвёт перезапуск самого агента (1.20, #7262) — его спрашивает обновлятор перед установкой: идущие
+    команды сервера (их потоки живут в процессе агента), листинги, которые агент запустил сам и ведёт (переживёт ли
+    их процесс перезапуск агента, не проверялось — ждём), и помощник рук посреди нажатия (обновлятор перезапускает и
+    его). Дела исполнителя здесь не названы: исполнитель — своя задача планировщика, обновлятор агента её не трогает."""
+    now = time.time() if now is None else now
+    hold: list[str] = []
+    exec_load(now, hold)
+    if LISTINGS is not None:
+        try:
+            hold += [f"идёт листинг {it.get('id')}" for it in LISTINGS.list() if it.get("running")]
+        except OSError as e:
+            log.warning("не прочитать идущие листинги (%s)", e)
+    hands_load(now, hold, [])
+    return hold
 
 
 def exec_enabled() -> bool:
@@ -716,7 +779,7 @@ def hands_health() -> dict:
                 "protocol": HANDS_PROTOCOL, "secret_set": hands_enabled(), "queue": None, "alive": False,
                 "age_sec": None, "session": None, "elevated": None, "pid": None, "host": None,
                 "queue_seen": None, "last_request": None, "done_since_start": None,
-                "hands_protocol": None, "hands_secret_set": None, "error": str(e)[:200]}
+                "hands_protocol": None, "hands_secret_set": None, "claude_auth": None, "error": str(e)[:200]}
 
 
 def _hands_health() -> dict:
@@ -745,6 +808,10 @@ def _hands_health() -> dict:
         "done_since_start": was.get("выполнено-за-запуск"),
         "hands_protocol": was.get("протокол"),
         "hands_secret_set": was.get("секрет-задан"),
+        # вход Claude для сессий по заданиям (#6896): итог сторожа входа Recovery Lab (`station/claude_auth.py`
+        # `health`) — ок / истёк / лимит / нет / не проверен и что сделать человеку. Токена там нет. Старый
+        # помощник поля не пишет — None, «не знаем», а не «вход есть».
+        "claude_auth": was.get("вход-claude") if isinstance(was.get("вход-claude"), dict) else None,
     }
 
 
@@ -1132,7 +1199,8 @@ def station_load(now: float | None = None, for_jobs=()) -> dict:
       - `jobs_active` > 0 в свежем пульсе без имён дел (исполнитель 1.3);
       - отметка `running` / `cancel_requested` / `extracting` в папке дела исполнителя, по которой он
         писал (`state.json`, `events.jsonl`) не раньше BUSY_STALE_SEC назад — дело кто-то ведёт;
-      - помощник рук посреди заявки (`сейчас` в его отметке): нажатие в окно комплекса не обрываем.
+      - помощник рук посреди заявки (`сейчас` в его отметке): нажатие в окно комплекса не обрываем;
+      - команда сервера посреди выполнения (`/exec`, 1.20, #7262): многочасовую выгрузку по одному «да» не рвём.
     `watching` — задание сессии станции (`op` из WATCH_JOB_OPS): она смотрит, как читает PC-3000/DE, носитель
     не держит, её процесс переключение не обрывает — выкатку она не держит (7070: иначе наблюдение держало
     выкатку до 6 ч, сервер ждёт занятую станцию `WAIT_MAX_MIN`).
@@ -1170,6 +1238,7 @@ def station_load(now: float | None = None, for_jobs=()) -> dict:
         except OSError as e:
             log.warning("не прочитать идущие листинги (%s)", e)
     hands_load(now, busy, stale)
+    exec_load(now, busy)
     root = jobs_root()
     if root is None or not root.is_dir():
         return out
@@ -2075,6 +2144,9 @@ class Handler(BaseHTTPRequestHandler):
                             "exec_max_timeout": {"sync": EXEC_MAX_TIMEOUT, "async": EXEC_ASYNC_MAX_TIMEOUT},
                             "tcp_keepalive": {"idle_ms": TCP_KEEPALIVE_IDLE_MS,
                                               "interval_ms": TCP_KEEPALIVE_INTERVAL_MS},
+                            # 1.20 (#7262): идущие команды сервера и что оборвёт перезапуск агента — по этому
+                            # полю обновлятор откладывает установку (`updater.py: restart_hold`)
+                            "exec_running": exec_running(), "restart_hold": restart_hold(),
                             # есть ли «руки» на станции: помощник PC-3000 в сессии пользователя (задача 4820)
                             "hands": hands_health(),
                             # кем работает агент и что он сам донастроил в agent.ini (задача 4872):
@@ -2412,6 +2484,11 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"error": "итога команды по этому номеру нет", "nonce": nonce, "nonce_used": used,
                         "state": "unknown" if used else "not_received"}, 404)
             return
+        if rec.get("state") == "running":
+            # 1.20 (#7262): ход идущей команды для журнала заявки — сколько идёт и когда агент снимет её сам.
+            now_run = next((it for it in exec_running() if it["nonce"] == nonce), None)
+            if now_run:
+                rec = dict(rec, running_sec=now_run["running_sec"], deadline=now_run["deadline"])
         self._json(rec)
 
     # ── руки станции (1.9, задача 4820) ──

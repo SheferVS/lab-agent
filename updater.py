@@ -11,6 +11,8 @@ agent.ini, сертификат, ключ, снимки и журналы жив
   1. спросить GitHub, какой коммит сейчас в ветке (`[update] repo`, `branch`; без git и без ключей —
      репозиторий открытый);
   2. тот же, что стоит, или уже признан плохим — выйти;
+  2а. агент занят тем, что оборвёт его перезапуск (`/health → restart_hold`: команда сервера, нажатие рук; 1.20,
+     #7262) — установку отложить до следующего прохода, но не дольше UPDATE_HOLD_MAX_SEC;
   3. скачать архив ИМЕННО этого коммита, взять только файлы из белого списка, проверить, что все .py
      компилируются;
   4. сохранить текущие файлы в `releases/prev`, разложить новые, записать REVISION;
@@ -48,6 +50,9 @@ NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 FILES = ("agent.py", "screen.py", "screen_helper.py", "updater.py", "datapool.py", "listings.py",
          "pc3000mon.py", "rlab.py", "station_update.py")
 log = logging.getLogger("lab_agent.updater")
+#: Сколько откладывать установку, пока агент занят (#7262): предел фоновой команды агента — 12 ч
+#: (`agent.EXEC_ASYNC_MAX_TIMEOUT`), плюс час запаса. Держит дольше — это уже не работа, а зависшая отметка: ставим.
+UPDATE_HOLD_MAX_SEC = 13 * 3600
 
 
 def _get(url: str, timeout: float = 30, accept: str | None = None) -> bytes:
@@ -153,6 +158,26 @@ def health(cfg: dict, wait: float = 60) -> dict:
     raise RuntimeError(f"агент не ответил на /health за {int(wait)} с: {last}")
 
 
+def restart_hold(cfg: dict) -> list[str] | None:
+    """Что оборвёт перезапуск агента сейчас — его `/health → restart_hold` (агент 1.20+, #7262). None — агент не
+    ответил или поля не знает (до 1.20): ставим как раньше, перезапуск и есть лечение неотвечающего агента."""
+    try:
+        h = health(cfg, wait=10)
+    except Exception as e:
+        log.info("агент не ответил перед установкой (%s) — не жду", e)
+        return None
+    hold = h.get("restart_hold") if isinstance(h, dict) else None
+    return [str(x) for x in hold] if isinstance(hold, list) else None
+
+
+def _held_sec(since: str, now: str) -> float | None:
+    """Сколько уже отложена установка. None — отметка не разобралась: отсчёт заново, а не «вечно ноль»."""
+    try:
+        return (datetime.fromisoformat(now) - datetime.fromisoformat(since)).total_seconds()
+    except (TypeError, ValueError):
+        return None
+
+
 def load_state() -> dict:
     try:
         return json.loads((HERE / "updater_state.json").read_text(encoding="utf-8"))
@@ -198,6 +223,23 @@ def run_once(cfg: dict, up: dict, *, check_only: bool = False) -> str:
         st["available"] = sha
         save_state(st)
         return f"есть новая версия {sha[:12]} (стоит {current[:12] or '—'})" + ("" if auto else "; auto = false — не ставлю")
+    # Агент посреди команды сервера: перезапуск убил бы её поток, итог стал бы `lost`, и многочасовую выгрузку
+    # пришлось бы просить заново новым «да» (#7262, №129/140/141 17.12). Ждём следующего прохода; спрашиваем до
+    # скачивания — проход раз в 5 минут не тянет архив зря.
+    hold = restart_hold(cfg)
+    if hold:
+        was = st.get("held") if isinstance(st.get("held"), dict) else {}
+        since = was.get("since") if was.get("sha") == sha else None
+        held = _held_sec(since, st["last_check"]) if since else None
+        if held is None:
+            since, held = st["last_check"], 0.0
+        if held < UPDATE_HOLD_MAX_SEC:
+            st["held"] = {"sha": sha, "since": since, "why": hold[:5]}
+            save_state(st)
+            return f"{sha[:12]} отложена ({int(held // 60)} мин): агент занят — {hold[0]}"
+        log.warning("%s: агент занят дольше %d ч (%s) — ставлю всё равно", sha[:12], UPDATE_HOLD_MAX_SEC // 3600,
+                    hold[0])
+    st.pop("held", None)
     try:
         allowed = {a.strip() for a in str(up.get("allowed_authors", "SheferVS")).split(",") if a.strip()}
         who = commit_authors(up["repo"], sha)

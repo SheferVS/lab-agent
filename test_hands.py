@@ -98,14 +98,17 @@ class HandsTest(unittest.TestCase):
             return []
         return [x[0] for x in json.loads(path.read_text(encoding="utf-8"))["used"]]
 
-    def write_state(self, *, age_sec=5, session=1, elevated=True, in_queue=0):
+    def write_state(self, *, age_sec=5, session=1, elevated=True, in_queue=0, claude_auth=None):
         self.hands.mkdir(parents=True, exist_ok=True)
         when = datetime.now(timezone.utc) - timedelta(seconds=age_sec)
-        (self.hands / "state.json").write_text(json.dumps({
+        data = {
             "время": when.isoformat(timespec="seconds"), "pid": 4242, "хост": "LAB-TEST",
             "сессия": session, "права-администратора": elevated, "папка": str(self.hands),
             "протокол": 1, "секрет-задан": True, "в-очереди": in_queue,
-        }, ensure_ascii=False), encoding="utf-8")
+        }
+        if claude_auth is not None:
+            data["вход-claude"] = claude_auth
+        (self.hands / "state.json").write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
 
     # ── 1: без секрета канала ручек нет ──
 
@@ -271,6 +274,17 @@ class HandsTest(unittest.TestCase):
 
         self.write_state(age_sec=agent.HANDS_ALIVE_SEC + 30)
         self.assertFalse(self.call("/health")[1]["hands"]["alive"], "лежалая отметка сошла за живого помощника")
+
+    def test_health_claude_auth(self):
+        """#6896: итог сторожа входа Claude из отметки помощника — в /health как есть; старый помощник — None."""
+        self.write_state()
+        self.assertIsNone(self.call("/health")[1]["hands"]["claude_auth"])
+        block = {"status": "expired", "ok": False, "text": "вход Claude: вход истёк или токен не принят",
+                 "fix": "на станции в окне команд: ... setup", "token_file": False}
+        self.write_state(claude_auth=block)
+        self.assertEqual(self.call("/health")[1]["hands"]["claude_auth"], block)
+        self.write_state(claude_auth="мусор")
+        self.assertIsNone(self.call("/health")[1]["hands"]["claude_auth"])
 
     def test_health_queue_counts_requests(self):
         self.write_state()
