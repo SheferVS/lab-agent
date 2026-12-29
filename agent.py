@@ -168,6 +168,19 @@ PC-3000/DE) — списком `watching`, переключение не дер�
 опрос не ответил — не удаляет ничего. Удаляет переименованием в `.trash-<ref>` одним ходом, потом корзину: занятую
 папку Windows переименовать не даёт, и версия остаётся целой. Каждая неудача — `prune ok=false` в журнале станции.
 Повторный приём той же метки поверх занятой версии её тоже больше не стирает: целую оставляет, обломок — отказ.
+
+1.21 (задача 10419, вместе с 7863; 29.12.2026) — команда кончилась, а процесс, который она запустила, работает.
+28.12 заявка №1071 (К46975) запустила две очереди чтения через `Start-Process -RedirectStandardOutput` и через 75 с
+вышла, а «идёт команда» висела 24 мин: `communicate()` ждал не программу, а закрытие её вывода, который унаследовал
+потомок, и после предела — уже без всякого предела. Исполнителя по таким заявкам не будили, готовое писалось
+неудачей. Без перенаправления заявка закрывалась сразу, зато процесс не видел никто: 19.12 выкатка перезапустила
+исполнитель LAB-2 посреди прохода по диску К46647. Теперь: ждём саму программу, вывод читают потоки, итог — с
+настоящим кодом и полем `left` («запущенный процесс остался работать», номера); живые потомки заявки — отдельным
+списком `/health → exec_left`, держат «занята» и `restart_hold`, пока читают или пишут, и перестают, как кончились.
+Потомков даёт задание Windows (Job Object), в которое программа кладётся до первой своей команды; агент их не
+снимает. Список переживает перезапуск агента (`exec_left.json`).
+Там же — две гонки журнала итогов: опрос сервера, попавший на запись итога, получал «не читается» или срывал саму
+запись, а вопрос сразу после «принято» — 404; оба ответа сервер читает как неудачу заявки.
 """
 
 import argparse
@@ -212,7 +225,7 @@ LOG_TAIL_BYTES = 256 * 1024
 MAX_LOG_LINES = 500
 _APPEND_LOCK = threading.Lock()
 
-VERSION = "1.20.1"  # 1.20.1 — уборка версий не портит занятую (8674); 1.20 — идущая команда сервера держит перезапуск и «занята» (7262); 1.19.1 — вход Claude станции в /health (6896); 1.19 = 1.17.1 + сводка 7666: память 1.10.4 (5306), выгрузка на шару 1.11 (6442), updater healed (4803), задачи PC-3000 в Bin 1.16 (6028), «занята» только нашей работой 1.18 (7070); 4903 — ждёт #3824; 1.17.1 — без окна (7642), 1.17 — 6943
+VERSION = "1.21"  # 1.21 — итог команды по концу программы, её живые потомки — отдельно (10419, 7863); 1.20.1 — уборка версий не портит занятую (8674); 1.20 — идущая команда сервера держит перезапуск и «занята» (7262); 1.19.1 — вход Claude станции в /health (6896); 1.19 = 1.17.1 + сводка 7666: память 1.10.4 (5306), выгрузка на шару 1.11 (6442), updater healed (4803), задачи PC-3000 в Bin 1.16 (6028), «занята» только нашей работой 1.18 (7070); 4903 — ждёт #3824; 1.17.1 — без окна (7642), 1.17 — 6943
 
 DELIVERY_SETUP_FILE = "delivery.json"       # шара и учётка выдачи от сервера (1.11, #6442)
 
@@ -269,6 +282,20 @@ _EXEC_RESULTS_LOCK = threading.Lock()
 _EXEC_RUNNING: dict[str, dict] = {}
 _EXEC_RUNNING_LOCK = threading.Lock()
 
+# ── Программа кончилась, а её потомок работает (1.21, #10419 и #7863) ──
+EXEC_DRAIN_SEC = 2.5                      # программа вышла: столько ждём хвост вывода, если его держит потомок
+EXEC_KILL_WAIT_SEC = 15                   # снятие по пределу: столько ждём taskkill и столько же — конца программы
+EXEC_LEFT_FILE = "exec_left.json"         # живые потомки заявок: перезапуск агента они переживают, память — нет
+EXEC_LEFT_TICK_SEC = 60                   # как часто сторож сверяет, жив ли процесс и двигаются ли его байты
+# Потомок держит станцию, пока работает. Ни байта за полчаса — забытое окно или зависшее чтение: не держит.
+# Сторож с опросом байты двигает всегда, но по капле: меньше 64 МБ за 12 ч — тоже не чтение носителя.
+EXEC_LEFT_IDLE_SEC = 30 * 60
+EXEC_LEFT_TRICKLE_SEC = 12 * 3600
+EXEC_LEFT_TRICKLE_BYTES = 64 * 1024 * 1024
+_EXEC_LEFT: list[dict] = []
+_EXEC_LEFT_LOCK = threading.RLock()
+_EXEC_LEFT_WATCH: threading.Thread | None = None
+
 
 def tcp_keepalive(sock, idle_ms: int = TCP_KEEPALIVE_IDLE_MS, interval_ms: int = TCP_KEEPALIVE_INTERVAL_MS) -> bool:
     """Включить TCP keepalive на принятом соединении. False — ОС не дала (ответ уйдёт и так, просто без проб)."""
@@ -310,7 +337,16 @@ def exec_result_write(nonce: str, rec: dict) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_name(path.name + ".tmp")
         tmp.write_text(json.dumps(rec, ensure_ascii=False), encoding="utf-8")
-        os.replace(tmp, path)
+        # Открытый кем-то файл Windows заменить не даёт. Свои читатели ждут на том же замке, чужому (антивирус) даём
+        # закрыть: незаписанный итог сервер прочтёт как «команда идёт» и закроет заявку неудачей (10419).
+        for left in range(10, -1, -1):
+            try:
+                os.replace(tmp, path)
+                return
+            except PermissionError:
+                if not left:
+                    raise
+                time.sleep(0.1)
 
 
 def exec_results_prune(now: float | None = None) -> int:
@@ -344,7 +380,9 @@ def exec_result_read(nonce: str) -> dict | None:
     if path is None:
         return None
     try:
-        rec = json.loads(path.read_text(encoding="utf-8"))
+        with _EXEC_RESULTS_LOCK:            # чтение посреди замены файла отвечало «не читается» и мешало записи
+            text = path.read_text(encoding="utf-8")
+        rec = json.loads(text)
     except FileNotFoundError:
         return None
     except (OSError, ValueError) as e:
@@ -356,24 +394,34 @@ def exec_result_read(nonce: str) -> dict | None:
     return rec
 
 
-def exec_run_recorded(appr: dict, cmd: str, shell: str, cwd: str | None, timeout: int, mode: str) -> dict:
-    """Выполнить команду и записать итог в `exec_results/<номер>.json` (сначала «идёт», потом итог).
-    → запись итога; поля `run_command` в ней те же, что раньше уходили в ответ /exec."""
+def exec_begin(appr: dict, shell: str, cwd: str | None, timeout: int, mode: str) -> dict:
+    """Записать команду идущей: в память и файлом «идёт». → начало записи итога. У команды без ожидания ответа
+    зовётся ДО «принято»: иначе вопрос сервера сразу следом получал 404 «итога не записала» (10419)."""
     nonce = str(appr.get("nonce") or "")
     base = {"nonce": nonce, "request_id": appr.get("request_id"), "by": appr.get("by"),
             "fingerprint": appr.get("fingerprint"), "shell": shell, "cwd": cwd, "timeout": timeout, "mode": mode,
             "agent_pid": os.getpid(), "agent_version": VERSION, "started": _utc_iso(), "state": "running"}
-    key = nonce or f"без номера {id(base)}"
     with _EXEC_RUNNING_LOCK:
-        _EXEC_RUNNING[key] = {"nonce": nonce, "t0": time.time(), "timeout": int(timeout), "mode": mode,
-                              "request_id": appr.get("request_id")}
+        _EXEC_RUNNING[nonce or f"без номера {id(base)}"] = {
+            "nonce": nonce, "t0": time.time(), "timeout": int(timeout), "mode": mode,
+            "request_id": appr.get("request_id")}
+    try:
+        exec_result_write(nonce, base)
+    except OSError as e:                   # журнал итогов — помощь, а не условие: команда идёт и без него
+        log.warning("итог команды %s не записан на старте: %s", nonce, e)
+    return base
+
+
+def exec_run_recorded(appr: dict, cmd: str, shell: str, cwd: str | None, timeout: int, mode: str,
+                      base: dict | None = None) -> dict:
+    """Выполнить команду и записать итог в `exec_results/<номер>.json` (сначала «идёт», потом итог).
+    → запись итога; поля `run_command` в ней те же, что раньше уходили в ответ /exec."""
+    base = base or exec_begin(appr, shell, cwd, timeout, mode)
+    nonce = base["nonce"]
+    key = nonce or f"без номера {id(base)}"
     try:
         try:
-            exec_result_write(nonce, base)
-        except OSError as e:               # журнал итогов — помощь, а не условие: команда идёт и без него
-            log.warning("итог команды %s не записан на старте: %s", nonce, e)
-        try:
-            res = run_command(cmd, shell=shell, cwd=cwd, timeout=timeout)
+            res = run_command(cmd, shell=shell, cwd=cwd, timeout=timeout, owner=base)
             rec = {**base, **res, "state": "done", "finished": _utc_iso()}
         except Exception as e:
             rec = {**base, "state": "failed", "error": f"{type(e).__name__}: {e}"[:400], "finished": _utc_iso()}
@@ -408,14 +456,385 @@ def exec_load(now: float, busy: list) -> None:
                     f"{it['running_sec'] // 60} мин из {it['timeout'] // 60}, предел до {it['deadline']}")
 
 
+class _Win:
+    """Процессы и задания Windows через ctypes — прототипы своей копии kernel32 (см. `runner_pid_alive`)."""
+
+    BREAKAWAY_OK = 0x800          # кто просит отдельное задание (окна PC-3000, сессия Claude) — получает, как раньше
+    CREATE_SUSPENDED = 0x4
+    QUERY_LIMITED, SYNCHRONIZE, WAIT_TIMEOUT = 0x1000, 0x00100000, 0x102
+
+    def __init__(self):
+        import ctypes as c
+        from ctypes import wintypes as w
+        self.c = c
+        self.k = k = c.WinDLL("kernel32", use_last_error=True)
+        self.nt = nt = c.WinDLL("ntdll")
+        size, ptr = c.c_size_t, c.c_void_p
+
+        class Basic(c.Structure):
+            _fields_ = [("ProcTime", c.c_int64), ("JobTime", c.c_int64), ("LimitFlags", w.DWORD), ("MinWs", size),
+                        ("MaxWs", size), ("ActiveLimit", w.DWORD), ("Affinity", size), ("Priority", w.DWORD),
+                        ("Scheduling", w.DWORD)]
+
+        class Io(c.Structure):
+            _fields_ = [(n, c.c_uint64) for n in ("ReadOps", "WriteOps", "OtherOps", "Read", "Write", "Other")]
+
+        class Extended(c.Structure):
+            _fields_ = [("Basic", Basic), ("Io", Io), ("ProcMem", size), ("JobMem", size), ("PeakProc", size),
+                        ("PeakJob", size)]
+
+        class Entry(c.Structure):
+            _fields_ = [("dwSize", w.DWORD), ("cntUsage", w.DWORD), ("pid", w.DWORD), ("heap", size),
+                        ("module", w.DWORD), ("threads", w.DWORD), ("ppid", w.DWORD), ("prio", w.LONG),
+                        ("flags", w.DWORD), ("exe", w.WCHAR * 260)]
+
+        class Ustr(c.Structure):
+            _fields_ = [("Length", w.USHORT), ("Max", w.USHORT), ("Buffer", ptr)]
+
+        self.Io, self.Extended, self.Entry, self.Ustr = Io, Extended, Entry, Ustr
+        for fn, res, args in (
+                (k.CreateJobObjectW, w.HANDLE, (ptr, w.LPCWSTR)),
+                (k.SetInformationJobObject, w.BOOL, (w.HANDLE, c.c_int, ptr, w.DWORD)),
+                (k.AssignProcessToJobObject, w.BOOL, (w.HANDLE, w.HANDLE)),
+                (k.QueryInformationJobObject, w.BOOL, (w.HANDLE, c.c_int, ptr, w.DWORD, ptr)),
+                (k.OpenProcess, w.HANDLE, (w.DWORD, w.BOOL, w.DWORD)),
+                (k.WaitForSingleObject, w.DWORD, (w.HANDLE, w.DWORD)),
+                (k.CloseHandle, w.BOOL, (w.HANDLE,)),
+                (k.GetProcessTimes, w.BOOL, (w.HANDLE, ptr, ptr, ptr, ptr)),
+                (k.GetProcessIoCounters, w.BOOL, (w.HANDLE, ptr)),
+                (k.QueryFullProcessImageNameW, w.BOOL, (w.HANDLE, w.DWORD, w.LPWSTR, ptr)),
+                (k.CreateToolhelp32Snapshot, w.HANDLE, (w.DWORD, w.DWORD)),
+                (k.Process32FirstW, w.BOOL, (w.HANDLE, ptr)), (k.Process32NextW, w.BOOL, (w.HANDLE, ptr)),
+                (nt.NtResumeProcess, c.c_long, (w.HANDLE,)),
+                (nt.NtQueryInformationProcess, c.c_long, (w.HANDLE, c.c_int, ptr, w.ULONG, ptr))):
+            fn.restype, fn.argtypes = res, args
+
+    # ── задание ──
+    def job_new(self):
+        """Задание без снятия процессов при закрытии: агент кончился — потомки работают дальше."""
+        job = self.k.CreateJobObjectW(None, None)
+        if not job:
+            raise OSError(f"CreateJobObject: {self.c.get_last_error()}")
+        info = self.Extended()
+        info.Basic.LimitFlags = self.BREAKAWAY_OK
+        if not self.k.SetInformationJobObject(job, 9, self.c.byref(info), self.c.sizeof(info)):
+            err = self.c.get_last_error()
+            self.k.CloseHandle(job)
+            raise OSError(f"SetInformationJobObject: {err}")
+        return job
+
+    def job_pids(self, job) -> list[int] | None:
+        """Живые процессы задания (и вложенных). None — не ответило: это не «никого нет»."""
+        c, room = self.c, 64
+        while room <= 65536:
+            class Ids(c.Structure):
+                _fields_ = [("assigned", c.c_uint32), ("count", c.c_uint32), ("ids", c.c_size_t * room)]
+            got = Ids()
+            ok = self.k.QueryInformationJobObject(job, 3, c.byref(got), c.sizeof(got), None)
+            if ok and got.assigned <= got.count:
+                return [int(got.ids[i]) for i in range(got.count)]
+            if not ok and c.get_last_error() != 234:         # ERROR_MORE_DATA — список длиннее, взять больше
+                return None
+            room *= 4
+        return None
+
+    # ── процесс ──
+    def look(self, pid: int) -> dict | None:
+        """Живой процесс: `born` (эпоха), `exe`, `cmd`, `io` (байты и число операций). None — такого уже нет.
+        Не открылся (чужой защищённый или как раз завершается) — поля пустые: он есть, но сведений о нём нет."""
+        c, k = self.c, self.k
+        h = k.OpenProcess(self.SYNCHRONIZE | self.QUERY_LIMITED, False, pid)
+        if not h:
+            return {"born": None, "exe": "", "cmd": "", "io": None} if c.get_last_error() == 5 else None
+        try:
+            if k.WaitForSingleObject(h, 0) != self.WAIT_TIMEOUT:
+                return None
+            t = [c.c_ulonglong() for _ in range(4)]
+            born = t[0].value / 1e7 - 11644473600 if k.GetProcessTimes(h, *(c.byref(x) for x in t)) else None
+            buf, n = c.create_unicode_buffer(1024), c.c_uint32(1024)
+            exe = buf.value if k.QueryFullProcessImageNameW(h, 0, buf, c.byref(n)) else ""
+            io = self.Io()
+            got = k.GetProcessIoCounters(h, c.byref(io))
+            return {"born": born, "exe": exe, "cmd": self._cmdline(h),
+                    "io": (io.Read + io.Write + io.Other, io.ReadOps + io.WriteOps + io.OtherOps) if got else None}
+        finally:
+            k.CloseHandle(h)
+
+    def _cmdline(self, h) -> str:
+        """Командная строка процесса (ProcessCommandLineInformation, Windows 8.1+). Не вышло — ''."""
+        c, need = self.c, self.c.c_ulong(0)
+        self.nt.NtQueryInformationProcess(h, 60, None, 0, c.byref(need))
+        if not 0 < need.value < 1 << 20:
+            return ""
+        buf = c.create_string_buffer(need.value)
+        if self.nt.NtQueryInformationProcess(h, 60, buf, need.value, c.byref(need)) != 0:
+            return ""
+        u = self.Ustr.from_buffer(buf)
+        return c.wstring_at(u.Buffer, u.Length // 2) if u.Buffer and u.Length else ""
+
+    def children(self) -> dict[int, list[int]]:
+        """Кто чей родитель сейчас: номер родителя → номера детей."""
+        c, k, out = self.c, self.k, {}
+        snap = k.CreateToolhelp32Snapshot(0x2, 0)
+        if not snap or snap == c.c_void_p(-1).value:
+            return out
+        try:
+            e = self.Entry()
+            e.dwSize = c.sizeof(e)
+            more = k.Process32FirstW(snap, c.byref(e))
+            while more:
+                out.setdefault(int(e.ppid), []).append(int(e.pid))
+                more = k.Process32NextW(snap, c.byref(e))
+        finally:
+            k.CloseHandle(snap)
+        return out
+
+
+_WIN: _Win | None = None
+
+
+def _win() -> _Win | None:
+    """Общий `_Win`; не Windows — None (тесты и разработка: потомков там не считаем)."""
+    global _WIN
+    if _WIN is None and os.name == "nt":
+        _WIN = _Win()
+    return _WIN
+
+
+def _exec_program(exe: str, cmd: str) -> str:
+    """Что за программа — для человека: имя exe и скрипта. Командная строка целиком наружу не идёт: в ней бывают
+    ссылки и ключи."""
+    name = re.split(r"[\\/]", exe or "")[-1] or "процесс"
+    m = re.search(r"""([^\\/"'\s]+\.(?:py|ps1|bat|cmd))(?=["'\s]|$)""", cmd or "", re.IGNORECASE)
+    return f"{name} {m.group(1)}" if m else name
+
+
+def _exec_order(text: str) -> str | None:
+    """Номер заказа из командной строки: `--order 46975` или папка `I:/46975_data`. Не нашёлся — None."""
+    m = (re.search(r"""--order["'\s=,]+K?(\d{4,6})\b""", text or "", re.IGNORECASE)
+         or re.search(r"""[\\/]K?(\d{5})(?=[_\\/"'\s]|$)""", text or "", re.IGNORECASE))
+    return m.group(1) if m else None
+
+
+def _exec_left_find(group: dict) -> dict[int, dict]:
+    """Живые процессы заявки: номер → сведения `_Win.look`.
+
+    Задание Windows помнит потомков, даже если их родитель вышел. Задания нет (не создалось или агент
+    перезапускался) — от известных живых процессов вниз по родителям. Окно консоли (conhost) не считаем."""
+    win = _win()
+    if win is None:
+        return {}
+    known = {p: v.get("born") for p, v in group["procs"].items()}
+    looked: dict[int, dict] = {}
+
+    def look(pid: int, born: float | None) -> bool:
+        """Жив и тот самый: номер ушедшего процесса Windows отдаёт другой программе."""
+        info = win.look(pid)
+        if info is None or (born and info["born"] and abs(info["born"] - born) > 1):
+            return False
+        looked[pid] = info
+        return True
+
+    pids = win.job_pids(group["job"]) if group.get("job") else None
+    if pids is not None:
+        for p in pids:
+            look(p, None)                            # в задании чужих нет — сверять рождение незачем
+    else:
+        # `roots` — программа заявки: она вышла, но её номер занят, пока агент держит её Popen
+        todo = [(p, b) for p, b in known.items() if look(p, b)] + list(group["roots"].items())
+        kids = win.children()
+        while todo:
+            parent, born = todo.pop()
+            for p in kids.get(parent, ()):
+                if p in looked or not look(p, None):
+                    continue
+                if born and looked[p]["born"] and looked[p]["born"] < born - 1:
+                    del looked[p]                    # старше «родителя» — ребёнок прежнего хозяина номера
+                    continue
+                todo.append((p, looked[p]["born"]))
+    return {p: i for p, i in looked.items() if re.split(r"[\\/]", i["exe"])[-1].lower() != "conhost.exe"}
+
+
+def _exec_left_refresh(now: float) -> list[dict]:
+    """Сверить живых потомков всех заявок и движение их байтов. → группы, где ещё кто-то жив."""
+    with _EXEC_LEFT_LOCK:
+        changed = False
+        for g in list(_EXEC_LEFT):
+            try:
+                live = _exec_left_find(g)
+            except Exception as e:             # не прочиталось — это не «кончились»: держим, что знали
+                log.warning("процессы заявки %s не прочитаны: %s", g["request_id"] or "?", e)
+                continue
+            if not live:
+                _EXEC_LEFT.remove(g)
+                changed = changed or bool(g["procs"])
+                if g["job"]:
+                    _win().k.CloseHandle(g["job"])
+                if g["procs"]:
+                    log.info("процессы заявки %s кончились: %s", g["request_id"] or "?", _exec_names(g["procs"]))
+                continue
+            changed = changed or set(live) != set(g["procs"])
+            procs = {}
+            for p, info in live.items():
+                was = g["procs"].get(p) or {}
+                io, old = info["io"], was.get("io")
+                if io is None:
+                    g["moved_at"] = g["work_at"] = now       # счётчики закрыты: не знаем — значит, держим
+                elif io != old:
+                    g["moved_at"] = now
+                    g["bytes"] += max(0, io[0] - (old[0] if old else 0))
+                procs[p] = {"born": info["born"] or was.get("born"), "io": io or old,
+                            "program": _exec_program(info["exe"], info["cmd"]) if info["exe"]
+                            else was.get("program") or "процесс"}
+                g["order"] = g["order"] or _exec_order(info["cmd"])
+            g["procs"] = procs
+            if g["bytes"] - g["work_bytes"] >= EXEC_LEFT_TRICKLE_BYTES:
+                g["work_at"], g["work_bytes"] = now, g["bytes"]
+        if changed:
+            _exec_left_save()
+        return list(_EXEC_LEFT)
+
+
+def _exec_names(procs: dict[int, dict]) -> str:
+    return ", ".join(f"{v['program']} (процесс {p})" for p, v in procs.items())
+
+
+def _exec_left_path() -> Path:
+    return Path(CONFIG.get("_config_path") or "agent.ini").resolve().with_name(EXEC_LEFT_FILE)
+
+
+def _exec_left_save() -> None:
+    """Список живых потомков — на диск. Не записался — не повод терять их в памяти."""
+    rows = [{**{k: g[k] for k in ("nonce", "request_id", "order", "since", "moved_at", "work_at")},
+             "procs": [{"pid": p, "born": v["born"], "program": v["program"]} for p, v in g["procs"].items()]}
+            for g in _EXEC_LEFT if g["procs"]]
+    path = _exec_left_path()
+    tmp = path.with_name(path.name + ".tmp")
+    try:
+        tmp.write_text(json.dumps(rows, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, path)
+    except OSError as e:
+        log.warning("%s не записан: %s", path.name, e)
+
+
+def exec_left_restore() -> int:
+    """После перезапуска агента: потомки прошлых заявок, которые ещё живы. → сколько заявок с живыми."""
+    try:
+        rows = json.loads(_exec_left_path().read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return 0
+    except (OSError, ValueError) as e:
+        log.warning("%s не прочитан: %s", EXEC_LEFT_FILE, e)
+        return 0
+    now = time.time()
+    with _EXEC_LEFT_LOCK:
+        for r in rows if isinstance(rows, list) else ():
+            try:
+                procs = {int(p["pid"]): {"born": p.get("born"), "io": None, "program": str(p.get("program") or "")}
+                         for p in r["procs"]}
+                _EXEC_LEFT.append({"nonce": r.get("nonce"), "request_id": r.get("request_id"),
+                                   "order": r.get("order"), "since": float(r["since"]), "job": None, "roots": {},
+                                   "procs": procs, "bytes": 0, "work_bytes": 0,
+                                   "moved_at": float(r.get("moved_at") or now),
+                                   "work_at": float(r.get("work_at") or now)})
+            except (AttributeError, KeyError, TypeError, ValueError) as e:
+                log.warning("строка %s не разобралась: %s", EXEC_LEFT_FILE, e)
+        left = len(_exec_left_refresh(now))
+    if left:
+        _exec_left_watch()
+    return left
+
+
+def _exec_left_watch() -> None:
+    """Сторож живых потомков: пока они есть, раз в минуту сверяет, кто жив и двигаются ли байты."""
+    global _EXEC_LEFT_WATCH
+
+    def loop():
+        global _EXEC_LEFT_WATCH
+        while True:
+            time.sleep(EXEC_LEFT_TICK_SEC)
+            with _EXEC_LEFT_LOCK:
+                if not _exec_left_refresh(time.time()):
+                    _EXEC_LEFT_WATCH = None
+                    return
+
+    with _EXEC_LEFT_LOCK:
+        if _EXEC_LEFT_WATCH is None:
+            _EXEC_LEFT_WATCH = threading.Thread(target=loop, name="exec-left", daemon=True)
+            _EXEC_LEFT_WATCH.start()
+
+
+def _exec_left_add(owner: dict | None, job, proc, born: float, cmd: str, grace: float) -> dict[int, dict]:
+    """Программа заявки вышла: остался ли кто-то работать. Остался — в список (держит «занята»), нет — задание
+    закрыть. `grace` — сколько подождать тех, кто как раз выходит следом за программой. → живые процессы."""
+    now, owner = time.time(), owner or {}
+    g = {"nonce": owner.get("nonce"), "request_id": owner.get("request_id"), "order": _exec_order(cmd), "since": now,
+         "job": job, "roots": {proc.pid: born}, "bytes": 0, "work_bytes": 0, "moved_at": now, "work_at": now,
+         # программа, которую не удалось снять по пределу, сама и есть оставшийся процесс
+         "procs": {} if proc.poll() is not None else {proc.pid: {"born": None, "io": None, "program": ""}}}
+    with _EXEC_LEFT_LOCK:
+        _EXEC_LEFT.append(g)
+    end = time.monotonic() + grace
+    while any(x is g for x in _exec_left_refresh(time.time())):
+        if time.monotonic() >= end:
+            with _EXEC_LEFT_LOCK:
+                g["roots"] = {}               # дальше номер программы может достаться чужому процессу
+                procs = dict(g["procs"])
+            _exec_left_watch()
+            return procs
+        time.sleep(0.1)
+    return {}
+
+
+def exec_left(now: float | None = None) -> list[dict]:
+    """Живые процессы, запущенные заявками, чья программа уже вышла (1.21): номер, программа, заказ, с какого
+    времени, сколько прочитано и записано, держат ли станцию и почему. Старшие первыми."""
+    now = time.time() if now is None else now
+    out = []
+    for g in sorted(_exec_left_refresh(now), key=lambda x: x["since"]):
+        if not g["procs"]:
+            continue
+        idle, slow = now - g["moved_at"], now - g["work_at"]
+        if idle > EXEC_LEFT_IDLE_SEC:
+            holds, why = False, f"не читает и не пишет {int(idle // 60)} мин"
+        elif slow > EXEC_LEFT_TRICKLE_SEC:
+            holds, why = False, (f"за {_age_text(slow)} меньше {EXEC_LEFT_TRICKLE_BYTES >> 20} МБ — похоже на "
+                                 f"сторожа, а не на чтение носителя")
+        else:
+            holds, why = True, (f"держит, пока работает; перестанет через {EXEC_LEFT_IDLE_SEC // 60} мин без чтения "
+                                f"и записи или через {EXEC_LEFT_TRICKLE_SEC // 3600} ч почти без них")
+        out.append({"request_id": g["request_id"], "nonce": g["nonce"], "order": g["order"],
+                    "since": _utc_iso(g["since"]), "running_sec": max(0, int(now - g["since"])),
+                    "procs": [{"pid": p, "program": v["program"],
+                               "started": _utc_iso(v["born"]) if v["born"] else None}
+                              for p, v in g["procs"].items()],
+                    "moved_mb": g["bytes"] >> 20, "idle_sec": max(0, int(idle)), "holds": holds, "why": why})
+    return out
+
+
+def exec_left_hold(now: float, busy: list, stale: list) -> None:
+    """Процесс, оставленный заявкой, — наша работа (7863): по нему читают диск клиента, и смена версии или
+    перезапуск под ним опасны так же, как под заданием исполнителя. Не работает — `stale`: видно, но не держит."""
+    for it in exec_left(now):
+        who = ", ".join(f"{p['program']} (процесс {p['pid']})" for p in it["procs"])
+        text = (f"работает процесс, запущенный заявкой {it['request_id'] or '?'}: {who}"
+                f"{', заказ К' + it['order'] if it['order'] else ''}, {it['running_sec'] // 60} мин")
+        if it["holds"]:
+            busy.append(text)
+        else:
+            stale.append(f"{text} — {it['why']}: станцию не держит")
+
+
 def restart_hold(now: float | None = None) -> list[str]:
     """Что оборвёт перезапуск самого агента (1.20, #7262) — его спрашивает обновлятор перед установкой: идущие
-    команды сервера (их потоки живут в процессе агента), листинги, которые агент запустил сам и ведёт (переживёт ли
+    команды сервера (их потоки живут в процессе агента), процессы, оставленные заявками (1.21: остановку задачи
+    планировщика они переживают — проба 29.12, Windows 10, — но их вывод в трубу агента оборвался бы), листинги, которые агент запустил сам и ведёт (переживёт ли
     их процесс перезапуск агента, не проверялось — ждём), и помощник рук посреди нажатия (обновлятор перезапускает и
     его). Дела исполнителя здесь не названы: исполнитель — своя задача планировщика, обновлятор агента её не трогает."""
     now = time.time() if now is None else now
     hold: list[str] = []
     exec_load(now, hold)
+    exec_left_hold(now, hold, [])
     if LISTINGS is not None:
         try:
             hold += [f"идёт листинг {it.get('id')}" for it in LISTINGS.list() if it.get("running")]
@@ -1033,10 +1452,87 @@ def _decode_out(b: bytes) -> str:
         return b.decode("cp866", "replace")
 
 
+class _OutPipe:
+    """Вывод программы в своём потоке: хранит начало (EXEC_MAX_OUT), остальное считает и выбрасывает.
+
+    Читает до закрытия, даже когда итог уже отдан: трубу мог унаследовать потомок, и закрытая с нашей стороны
+    труба уронила бы его на первой же записи — посреди чтения диска клиента."""
+
+    def __init__(self, pipe):
+        self.pipe, self.buf, self.total = pipe, bytearray(), 0
+        self.done = False                       # итог отдан: копить больше незачем
+        self.lock = threading.Lock()
+        self.thread = threading.Thread(target=self._read, name="exec-out", daemon=True)
+        self.thread.start()
+
+    def _read(self):
+        try:
+            while data := self.pipe.read1(65536):
+                with self.lock:
+                    if not self.done:
+                        self.total += len(data)
+                        self.buf += data[:EXEC_MAX_OUT - len(self.buf)]
+        except (OSError, ValueError) as e:
+            log.debug("вывод команды оборвался: %s", e)
+        finally:
+            self.pipe.close()
+
+    def take(self, wait: float) -> tuple[bytes, bool, bool]:
+        """→ (вывод, обрезан ли, держит ли его ещё кто-то). Ждёт закрытия не дольше `wait` секунд."""
+        self.thread.join(max(0.0, wait))
+        with self.lock:
+            self.done = True
+            return bytes(self.buf), self.total > EXEC_MAX_OUT, self.thread.is_alive()
+
+
+def _exec_start(args, use_shell: bool, cwd: str | None):
+    """Запустить программу сразу в своём задании Windows — по нему потом видны все её потомки. → (процесс, задание).
+
+    Программа стартует замороженной и отпускается уже в задании: иначе быстрый `start` успел бы породить потомка
+    раньше. Задание не вышло — команда идёт без него (потомки ищутся по родителям): учёт не условие запуска."""
+    import subprocess
+    kw = dict(shell=use_shell, cwd=cwd or None, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+              stderr=subprocess.PIPE)
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    job = win = None
+    try:
+        win = _win()
+        job = win.job_new() if win else None
+    except (OSError, AttributeError) as e:
+        log.warning("задание для потомков команды не создано: %s", e)
+    if not job:
+        return subprocess.Popen(args, creationflags=flags, **kw), None
+    try:
+        proc = subprocess.Popen(args, creationflags=flags | win.CREATE_SUSPENDED, **kw)
+    except BaseException:
+        win.k.CloseHandle(job)
+        raise
+    if not win.k.AssignProcessToJobObject(job, int(proc._handle)):
+        log.warning("команда не вошла в задание: %s", win.c.get_last_error())
+        win.k.CloseHandle(job)
+        job = None
+    rc = win.nt.NtResumeProcess(int(proc._handle))
+    if rc != 0:                       # ни одной команды ещё не выполнено — снять и запустить обычным образом
+        log.warning("замороженная команда не отпускается (%#x) — запускаю без задания", rc & 0xFFFFFFFF)
+        proc.kill()
+        proc.stdout.close()
+        proc.stderr.close()
+        if job:
+            win.k.CloseHandle(job)
+        return subprocess.Popen(args, creationflags=flags, **kw), None
+    return proc, job
+
+
 def run_command(cmd: str, *, shell: str = "cmd", cwd: str | None = None,
-                timeout: int = EXEC_DEFAULT_TIMEOUT) -> dict:
-    """Выполнить команду и вернуть {exit_code, stdout, stderr, ms, timed_out, truncated}. PowerShell — через
-    -EncodedCommand: так текст команды доходит как есть, без споров о кавычках командной строки."""
+                timeout: int = EXEC_DEFAULT_TIMEOUT, owner: dict | None = None) -> dict:
+    """Выполнить команду и вернуть {exit_code, stdout, stderr, ms, timed_out, truncated, left, left_pids}.
+    PowerShell — через -EncodedCommand: так текст команды доходит как есть, без споров о кавычках командной строки.
+
+    Ждём саму программу, а не закрытия её вывода (1.21, #10419): вывод наследует процесс, запущенный через
+    `Start-Process -RedirectStandardOutput` или `start /b`, и держит его часами. Программа вышла — итог сразу, с её
+    кодом; оставшийся процесс не снимаем, он назван в `left` словами и в `left_pids` номерами и держит «занята»
+    (`exec_left`). Предел кончился при живой программе — снимается её дерево, `timed_out`. Каждое ожидание — с
+    пределом. `owner` — запись заявки (`exec_run_recorded`): чей это процесс."""
     import base64
     import subprocess
     if shell == "powershell":
@@ -1046,24 +1542,43 @@ def run_command(cmd: str, *, shell: str = "cmd", cwd: str | None = None,
         use_shell = False
     else:
         args, use_shell = cmd, True
-    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-    t0 = time.monotonic()
-    proc = subprocess.Popen(args, shell=use_shell, cwd=cwd or None, stdin=subprocess.DEVNULL,
-                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=flags)
+    t0, born = time.monotonic(), time.time()
+    proc, job = _exec_start(args, use_shell, cwd)
+    pipes = [_OutPipe(proc.stdout), _OutPipe(proc.stderr)]
     timed_out = False
     try:
-        out, err = proc.communicate(timeout=timeout)
+        proc.wait(timeout=timeout)
     except subprocess.TimeoutExpired:
-        timed_out = True
-        subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True, creationflags=flags)
-        out, err = proc.communicate()
+        timed_out = proc.poll() is None        # успела выйти на самом пределе — это не обрыв
+    if timed_out:
+        try:
+            subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], stdin=subprocess.DEVNULL,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=EXEC_KILL_WAIT_SEC,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            proc.wait(timeout=EXEC_KILL_WAIT_SEC)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            log.warning("команда не снялась по пределу (процесс %s): %s", proc.pid, e)
     ms = int((time.monotonic() - t0) * 1000)
-    truncated = len(out) > EXEC_MAX_OUT or len(err) > EXEC_MAX_OUT
-    res = {"exit_code": proc.returncode, "stdout": _decode_out(out[:EXEC_MAX_OUT]),
-           "stderr": _decode_out(err[:EXEC_MAX_OUT]), "ms": ms, "timed_out": timed_out, "truncated": truncated}
-    log.info("exec [%s] %s → код %s за %d мс%s", shell, cmd[:500].replace("\n", " ⏎ "), proc.returncode, ms,
-             " (по таймауту)" if timed_out else "")
+    end = time.monotonic() + EXEC_DRAIN_SEC
+    (out, cut_out, held_out), (err, cut_err, held_err) = [p.take(end - time.monotonic()) for p in pipes]
+    held = held_out or held_err
+    try:
+        procs = _exec_left_add(owner, job, proc, born, cmd, 0.0 if held else 0.5)
+    except Exception:                          # команда выполнена: сбой учёта не должен стать её неудачей
+        log.exception("потомки команды не посчитаны")
+        procs = {}
+    code, left = proc.poll(), None
+    if procs:
+        left = (f"программа не снялась по пределу и ещё работает: {_exec_names(procs)}" if code is None
+                else f"запущенный процесс остался работать: {_exec_names(procs)}")
+    elif held:
+        left = "запущенный процесс остался работать: держит вывод команды, номер не известен"
+    res = {"exit_code": code, "stdout": _decode_out(out), "stderr": _decode_out(err), "ms": ms,
+           "timed_out": timed_out, "truncated": cut_out or cut_err, "left": left, "left_pids": sorted(procs)}
+    log.info("exec [%s] %s → код %s за %d мс%s%s", shell, cmd[:500].replace("\n", " ⏎ "), code, ms,
+             " (по таймауту)" if timed_out else "", f"; {left}" if left else "")
     return res
+
 
 POOL = None        # datapool.Index — индекс дисков (None — выключен: index = off)
 COPIER = None      # datapool.Copier — выгрузка на шару
@@ -1209,7 +1724,8 @@ def station_load(now: float | None = None, for_jobs=()) -> dict:
       - отметка `running` / `cancel_requested` / `extracting` в папке дела исполнителя, по которой он
         писал (`state.json`, `events.jsonl`) не раньше BUSY_STALE_SEC назад — дело кто-то ведёт;
       - помощник рук посреди заявки (`сейчас` в его отметке): нажатие в окно комплекса не обрываем;
-      - команда сервера посреди выполнения (`/exec`, 1.20, #7262): многочасовую выгрузку по одному «да» не рвём.
+      - команда сервера посреди выполнения (`/exec`, 1.20, #7262): многочасовую выгрузку по одному «да» не рвём;
+      - процесс, который команда запустила и оставила работать (1.21, #7863), пока он читает или пишет.
     `watching` — задание сессии станции (`op` из WATCH_JOB_OPS): она смотрит, как читает PC-3000/DE, носитель
     не держит, её процесс переключение не обрывает — выкатку она не держит (7070: иначе наблюдение держало
     выкатку до 6 ч, сервер ждёт занятую станцию `WAIT_MAX_MIN`).
@@ -1248,6 +1764,7 @@ def station_load(now: float | None = None, for_jobs=()) -> dict:
             log.warning("не прочитать идущие листинги (%s)", e)
     hands_load(now, busy, stale)
     exec_load(now, busy)
+    exec_left_hold(now, busy, stale)
     root = jobs_root()
     if root is None or not root.is_dir():
         return out
@@ -2156,6 +2673,8 @@ class Handler(BaseHTTPRequestHandler):
                             # 1.20 (#7262): идущие команды сервера и что оборвёт перезапуск агента — по этому
                             # полю обновлятор откладывает установку (`updater.py: restart_hold`)
                             "exec_running": exec_running(), "restart_hold": restart_hold(),
+                            # 1.21 (#10419, #7863): процессы, оставленные заявками, чья программа уже вышла
+                            "exec_left": exec_left(),
                             # есть ли «руки» на станции: помощник PC-3000 в сессии пользователя (задача 4820)
                             "hands": hands_health(),
                             # кем работает агент и что он сам донастроил в agent.ini (задача 4872):
@@ -2462,7 +2981,8 @@ class Handler(BaseHTTPRequestHandler):
                  appr.get("request_id") or "—", ", без ожидания ответа" if detached else "")
         if detached:
             # 1.17 (#6943): ответ сразу, итог — `GET /exec/<номер>`. Соединение не висит на время команды.
-            threading.Thread(target=exec_run_recorded, args=(appr, cmd, shell, cwd, timeout, "async"),
+            base = exec_begin(appr, shell, cwd, timeout, "async")
+            threading.Thread(target=exec_run_recorded, args=(appr, cmd, shell, cwd, timeout, "async", base),
                              name=f"exec-{nonce[:12]}", daemon=True).start()
             self._json({"ok": True, "async": True, "nonce": nonce, "state": "running", "timeout": timeout,
                         "result": f"/exec/{nonce}"}, 202)
@@ -2473,7 +2993,8 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"error": rec.get("error") or "команда не запустилась", "nonce": nonce}, 500)
             return
         self._json({"ok": True, "nonce": nonce,
-                    **{k: rec.get(k) for k in ("exit_code", "stdout", "stderr", "ms", "timed_out", "truncated")}})
+                    **{k: rec.get(k) for k in ("exit_code", "stdout", "stderr", "ms", "timed_out", "truncated",
+                                              "left", "left_pids")}})
 
     def _get_exec_result(self, route: str):
         """`GET /exec/<номер>` (1.17, #6943) — итог команды по номеру разрешения: `state` running | done | failed |
@@ -3000,6 +3521,11 @@ def main():
         setup_listings()
     except Exception:
         log.exception("листинги не запущены")
+
+    try:
+        exec_left_restore()              # чтение, которое шло до перезапуска агента, снова держит «занята» (1.21)
+    except Exception:
+        log.exception("процессы прошлых заявок не подняты")
 
     server = ThreadingHTTPServer(("0.0.0.0", port), Handler)
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)

@@ -29,6 +29,7 @@ IMAGE_KINDS = ("pc3000-chunks", "file-image")
 DE_KINDS = ("de-storage", "deff", "de-versions")      # хранилище PC-3000 DE: построитель открывает папку задачи
 ID_RE = re.compile(r"^[0-9A-Za-z_-]{1,80}$")
 MAX_PARALLEL = 2
+KILL_WAIT_SEC = 15        # отмена: столько ждём taskkill и столько же — конца построителя
 BELOW_NORMAL = 0x00004000
 NO_WINDOW = 0x08000000
 
@@ -147,9 +148,17 @@ class Listings:
             p = self.procs.get(bid)
             if not p:
                 return False
-            subprocess.run(["taskkill", "/PID", str(p.pid), "/T", "/F"], capture_output=True,
-                           creationflags=NO_WINDOW)
-            self.procs.pop(bid, None)
+            # Каждое ожидание — с пределом (10419): замок держит все листинги, а построитель, застрявший на чтении
+            # сбойного диска, может не сняться. Тогда он остаётся в списке идущих — станция занята, и это правда.
+            try:
+                subprocess.run(["taskkill", "/PID", str(p.pid), "/T", "/F"], stdin=subprocess.DEVNULL,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=KILL_WAIT_SEC,
+                               creationflags=NO_WINDOW)
+                p.wait(timeout=KILL_WAIT_SEC)
+            except (OSError, subprocess.TimeoutExpired) as e:
+                log.warning("листинг %s: построитель %s не снялся: %s", bid, p.pid, e)
+            if p.poll() is not None:
+                self.procs.pop(bid, None)
         d = self._dir(bid)
         if d:
             try:

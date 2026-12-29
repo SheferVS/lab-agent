@@ -9,6 +9,8 @@ releases/
 *.log
 *.log.*
 updater_state.json
+exec_left.json
+exec_results/
 REVISION
 __pycache__/
 

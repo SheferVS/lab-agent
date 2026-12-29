@@ -140,7 +140,7 @@ openssl x509 -in station.crt -noout -fingerprint -sha256
 
 | Путь | Параметры | Ответ |
 |---|---|---|
-| `/health` | — | `{ok, name, version, commit, roots: [{path, exists}], pc3000_read: [Bin, чьи задачи открыты на чтение], jobs, exec, exec_approval, exec_result, exec_async, exec_max_timeout, tcp_keepalive, delivery_setup: {source, root, user, key_fp}, delivery_threads, delivery_probe, memory: {rss_mb, private_mb, peak_mb, pid, uptime_sec}, hands: {…}, rlab: {…}}` — `commit` из файла `REVISION` (пишет обновлятор); `exec_approval` = станция проверяет разрешение владельца, `hands` = есть ли «руки» (см. ниже); `pc3000_read` — 1.16, `delivery_*` — 1.11, `memory` — 1.10.4, `exec_result…tcp_keepalive` — 1.17; `exec_running` (идущие команды сервера: номер, заявка, sync/async, `running_sec`, `deadline`) и `restart_hold` (что оборвёт перезапуск агента — по нему обновлятор откладывает установку) — 1.20, #7262 |
+| `/health` | — | `{ok, name, version, commit, roots: [{path, exists}], pc3000_read: [Bin, чьи задачи открыты на чтение], jobs, exec, exec_approval, exec_result, exec_async, exec_max_timeout, tcp_keepalive, delivery_setup: {source, root, user, key_fp}, delivery_threads, delivery_probe, memory: {rss_mb, private_mb, peak_mb, pid, uptime_sec}, hands: {…}, rlab: {…}}` — `commit` из файла `REVISION` (пишет обновлятор); `exec_approval` = станция проверяет разрешение владельца, `hands` = есть ли «руки» (см. ниже); `pc3000_read` — 1.16, `delivery_*` — 1.11, `memory` — 1.10.4, `exec_result…tcp_keepalive` — 1.17; `exec_running` (идущие команды сервера: номер, заявка, sync/async, `running_sec`, `deadline`) и `restart_hold` (что оборвёт перезапуск агента — по нему обновлятор откладывает установку) — 1.20, #7262; `exec_left` (процессы, оставленные работать заявками, чья программа уже вышла) — 1.21, #10419 |
 | `/station` | `lines=50` (до 500) | `{agent_version, now, runner, memory: {…}, volumes: [{letter, type, label, fs, total, free}], logs: [{name, size, mtime, tail}]}` — пульс исполнителя из `jobs_dir/_runner.json` (мёртв, если `at` старше трёх `poll_seconds`), тома, хвосты `*.log` из папки `logfile` |
 | `/order-dir` | `num=45685` | `{found, path}` — свежая папка заказа внутри корней |
 | `/tree` | `path=H:\45685` | `{base, files: [{path, rel, size, mtime}], count, bytes, truncated}` |
@@ -188,6 +188,17 @@ truncated, started, finished, request_id, by, mode}`; `lost` — агент пе
 хотя всё было сделано. №140 (15 мин) показала где: агент отправил ответ 200, а сервер не получил ни байта — ответ,
 который станция шлёт первой после долгой тишины, пропадает на роутере офиса; keepalive держит соединение живым. `/health`: `exec_result`, `exec_async`,
 `exec_max_timeout: {sync, async}`, `tcp_keepalive`.
+
+**Команда кончилась, а её процесс работает (1.21, #10419 и #7863).** Итог приходит по концу самой программы, а не по
+закрытию её вывода: процесс, запущенный через `Start-Process -RedirectStandardOutput` или `start /b`, вывод наследует и
+держал заявку «идёт» часами (№1071, К46975). В итоге — настоящий код, `left` («запущенный процесс остался работать: …»
+или null) и `left_pids`; `timed_out` — только если предел кончился при живой программе, тогда снимается её дерево.
+Оставшийся процесс агент не снимает: по нему читают диск клиента. Он виден в `/health → exec_left`:
+`[{request_id, nonce, order, since, running_sec, procs: [{pid, program, started}], moved_mb, idle_sec, holds, why}]`
+и держит «занята» (`GET /rlab → busy`) и `restart_hold`, пока жив и работает. Не держит (уходит в `stale` с причиной),
+если 30 мин не читает и не пишет или за 12 ч сдвинул меньше 64 МБ (окно, сторож). Потомков даёт задание Windows (Job
+Object); процесс, который попросил отдельное задание (`CREATE_BREAKAWAY_FROM_JOB`) или поднят планировщиком, сюда не
+попадает. Список переживает перезапуск агента — `exec_left.json` рядом с `agent.ini`.
 
 **Руки станции (1.9, задача 4820)** — действия в окнах PC-3000 и Data Extractor. Агент работает в служебной сессии
 Windows и окнам комплекса послать ничего не может (сессия 0 + защита UIPI: ядра PC-3000 идут от администратора),
@@ -485,8 +496,8 @@ screens_dir =               ; пусто — папка screens рядом с ag
 текущие файлы в `releases/prev`, ставит новые, пишет `REVISION`, перезапускает задачи агента и помощника и
 спрашивает `/health`. Агент не поднялся или поднялся не тем коммитом — откат на прежние файлы, коммит
 записывается в плохие и больше не берётся. Состояние — `updater_state.json`, журнал — `updater.log`.
-С 1.20 (#7262) перед скачиванием обновлятор спрашивает `/health → restart_hold`: идёт команда сервера, листинг или нажатие
-рук — установка откладывается до следующего прохода (`held` в `updater_state.json`), не дольше 13 ч; агент не
+С 1.20 (#7262) перед скачиванием обновлятор спрашивает `/health → restart_hold`: идёт команда сервера, листинг, нажатие рук или (с
+1.21) работает процесс, оставленный заявкой, — установка откладывается до следующего прохода (`held` в `updater_state.json`), не дольше 13 ч; агент не
 ответил или старше 1.20 — ставит как раньше.
 
 В `agent.ini`:
