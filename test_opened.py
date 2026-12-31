@@ -238,6 +238,32 @@ class OpenedTest(unittest.TestCase):
         for bad in ("секунд", "файловых", "СЕКРЕТ", "экземпляр"):
             self.assertNotIn(bad, text)
 
+    STORE = {"программа": "закрыта", "примечание": "закрылась программа PC-3000 SAS, с ней ушли все тома",
+             "пропали": [{"letter": "K", "model": "ST12000VE001-3BN", "serial": "ZV700BY6", "volume_serial": "F0E5D7BD",
+                          "label": "Yeah", "port": "SAS1", "state": "нет", "since": "2026-12-31T10:12:50Z",
+                          "since_note": "", "orders": ["46623"], "confirmed": True}],
+             "не-так": [{"letter": "O", "model": "HUS726060ALS640", "port": "SAS3", "state": "только-чтение",
+                         "since": None, "orders": ["43782"], "confirmed": False}]}
+
+    def test_storage_disks_go_out_without_time_serials_and_labels(self):
+        """10072: в пульсе /opened — буква, модель, порт, состояние, заказы; время пропажи, серийники и метки не уходят."""
+        snap = snapshot(datetime.now(timezone.utc), 120)
+        snap["диски-хранения"] = self.STORE
+        self.write_now(snap)
+        got = self.call("/opened")[1]["now"]["диски-хранения"]
+        self.assertEqual(got["программа"], "закрыта")
+        self.assertEqual(got["пропали"], [{"буква": "K", "модель": "ST12000VE001-3BN", "порт": "SAS1", "состояние": "нет",
+                                           "заказы": ["46623"], "подтверждён": True}])
+        self.assertEqual(got["не-так"][0]["состояние"], "только-чтение")
+        text = json.dumps(got, ensure_ascii=False)
+        for bad in ("10:12:50", "ZV700BY6", "F0E5D7BD", "Yeah"):
+            self.assertNotIn(bad, text)
+        self.assertEqual(self.call("/opened?full=1")[1]["now"]["диски-хранения"], self.STORE)
+
+    def test_snapshot_without_storage_disks_has_empty_field_not_a_crash(self):
+        self.fresh_now()
+        self.assertEqual(self.call("/opened")[1]["now"]["диски-хранения"], {})
+
     def test_snapshot_without_terminals_has_an_empty_list_not_a_crash(self):
         """Снимок старого помощника (до 10265) ключа не знает — пульс не падает."""
         self.fresh_now()
