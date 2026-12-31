@@ -191,6 +191,18 @@ PC-3000/DE) — списком `watching`, переключение не дер�
 подставляет свой адрес всем, а по ответу 403 сервер узнаёт, что у станции устарел `allow_ips`.
 Там же — корень без тома (LAB-2, `M:\\`: буква есть, тома нет, WinError 87) ронял /health в 500 и уронил бы запуск
 агента: теперь это «корня нет» с причиной (`root_state`).
+
+1.24 (задача 9340, вместе с 9333; 31.12.2026) — у /health и /rlab нет предела времени. 26.12 и 31.12 LAB-VLAD, 31.12
+LAB-2 (карта в USB-ридере, `M:\\` отвечает «timeout»): /station отвечал за секунды, а /health молчал минуты — и обновлятор
+спрашивает его до и после установки (5 с на попытку; не ответил за 60 с — откатывает версию). Любая из проверок
+ответа (resolve и exists по корням данных, замок папок PC-3000, шара выдачи, занятость, git) могла держать весь ответ.
+Теперь каждая — в своём потоке (`run_bounded`), все разом, общий срок /health — HEALTH_DEADLINE (меньше 5 с обновлятора).
+Не успела — поле ответа `late: ["не успел: <что>"]` и строка в журнал с названием проверки и сроком; когда висевшая
+проверка всё-таки кончилась — вторая строка «шла N с». Проверка, что ещё висит, второй поток не заводит (иначе на
+тормозящем диске копились бы потоки). «Не знаем» не читается как «свободно»: `restart_hold` при срыве — «не успел: …»
+(обновлятор откладывает установку), `/rlab → busy` — так же; для ответа без решений (hands, opened, delivery…) отдаётся
+последнее удачное значение. Корни: resolve с кэшем на ROOTS_RESOLVE_TTL и пределом, поэтому /tree, /file и запуск агента
+(список «корни не найдены» до открытия порта) больше не ждут висящий корень.
 """
 
 import argparse
@@ -235,7 +247,7 @@ LOG_TAIL_BYTES = 256 * 1024
 MAX_LOG_LINES = 500
 _APPEND_LOCK = threading.Lock()
 
-VERSION = "1.23"  # 1.23 — рукопожатие TLS в потоке клиента, корень без тома не роняет агента (11466); 1.21 — итог команды по концу программы, её живые потомки — отдельно (10419, 7863); 1.20.1 — уборка версий не портит занятую (8674); 1.20 — идущая команда сервера держит перезапуск и «занята» (7262); 1.19.1 — вход Claude станции в /health (6896); 1.19 = 1.17.1 + сводка 7666: память 1.10.4 (5306), выгрузка на шару 1.11 (6442), updater healed (4803), задачи PC-3000 в Bin 1.16 (6028), «занята» только нашей работой 1.18 (7070); 4903 — ждёт #3824; 1.17.1 — без окна (7642), 1.17 — 6943
+VERSION = "1.24"  # 1.24 — предел времени у /health, /rlab и корней данных (9340, 9333); 1.23 — рукопожатие TLS в потоке клиента, корень без тома не роняет агента (11466); 1.21 — итог команды по концу программы, её живые потомки — отдельно (10419, 7863); 1.20.1 — уборка версий не портит занятую (8674); 1.20 — идущая команда сервера держит перезапуск и «занята» (7262); 1.19.1 — вход Claude станции в /health (6896); 1.19 = 1.17.1 + сводка 7666: память 1.10.4 (5306), выгрузка на шару 1.11 (6442), updater healed (4803), задачи PC-3000 в Bin 1.16 (6028), «занята» только нашей работой 1.18 (7070); 4903 — ждёт #3824; 1.17.1 — без окна (7642), 1.17 — 6943
 
 DELIVERY_SETUP_FILE = "delivery.json"       # шара и учётка выдачи от сервера (1.11, #6442)
 
@@ -2251,17 +2263,156 @@ def screens_dir() -> Path:
     return Path(CONFIG.get("screens_dir") or Path(__file__).resolve().with_name("screens"))
 
 
-def _roots() -> list[Path]:
-    out = []
-    for raw in CONFIG.get("data_roots", "").split(";"):
-        raw = raw.strip()
-        if not raw:
-            continue
+# ── проверки с пределом времени (9340, 9333) ──
+# Любое обращение к диску на станции может повиснуть минутами: корень на отвалившемся USB-ридере (LAB-2, `M:\`),
+# занятый или тормозящий HDD. /station от этого защищён с 1.2 (`list_volumes`: поток на том с пределом), /health,
+# /rlab и корни данных — не были, а обновлятор ждёт /health 5 с на попытку. Здесь одна общая обёртка.
+HEALTH_DEADLINE = 3.5         # с на весь /health: обновлятор ждёт 5 с на попытку (updater.health)
+RLAB_DEADLINE = 10.0          # с на /rlab: занятость читает папки дел, на нагруженном диске это секунды
+ROOTS_TIMEOUT = 2.5           # с на проверку всех корней разом (resolve, потом exists)
+ROOTS_RESOLVE_TTL = 60.0      # корень раскрывается раз в минуту: путь диска не меняется, а запросов к нему много
+PC3000_BINS_LOCK_WAIT = 1.0   # с ждать замок перечня Bin PC-3000, потом отдать прошлый перечень
+SLOW_CHECK_LOG_SEC = 1.0      # проверка дольше этого — строка в журнал, даже если ответ уже ушёл
+CHECK_LOG_EVERY = 30.0        # одну и ту же строку «не успела» не чаще раза в столько секунд
+_CHECKS: dict = {}            # имя → идущая или последняя проверка
+_CHECKS_LOCK = threading.Lock()
+_CHECK_LAST_GOOD: dict = {}   # имя → последнее удачное значение
+_CHECK_LOGGED: dict = {}      # имя+причина → когда писали в журнал
+
+
+class _Check:
+    __slots__ = ("name", "started", "done", "value", "error", "elapsed", "gave_up")
+
+    def __init__(self, name: str):
+        self.name, self.started = name, time.monotonic()
+        self.done, self.value, self.error, self.elapsed = threading.Event(), None, None, None
+        self.gave_up = False         # кто-то уже не дождался её в срок: следующие не ждут вовсе
+
+
+def _check_log_once(key: str, text: str, *args) -> None:
+    """Предупреждение в журнал не чаще раза в CHECK_LOG_EVERY на ключ: /tree по висящему корню приходит пачкой."""
+    now = time.monotonic()
+    if now - _CHECK_LOGGED.get(key, -1e9) < CHECK_LOG_EVERY:
+        return
+    _CHECK_LOGGED[key] = now
+    log.warning(text, *args)
+
+
+def _check_start(key: str, fn) -> _Check:
+    """Запустить `fn` в потоке. Проверка с этим ключом уже идёт — вернуть её, второй поток не заводить: на висящем
+    диске каждый запрос плодил бы по зависшему потоку."""
+    with _CHECKS_LOCK:
+        cur = _CHECKS.get(key)
+        if cur is not None and not cur.done.is_set():
+            return cur
+        job = _CHECKS[key] = _Check(key)
+
+    def work():
         try:
-            out.append(Path(raw).resolve())
+            job.value = fn()
+            _CHECK_LAST_GOOD[key] = job.value
         except Exception as e:
-            log.warning("нерабочий корень %s: %s", raw, e)
+            job.error = e
+        finally:
+            job.elapsed = time.monotonic() - job.started
+            job.done.set()
+            if job.elapsed >= SLOW_CHECK_LOG_SEC:   # причина видна по журналу, даже когда ответ ушёл без неё
+                log.warning("проверка «%s» шла %.1f с%s", key, job.elapsed,
+                            f" и упала: {type(job.error).__name__}: {str(job.error)[:150]}" if job.error else "")
+
+    threading.Thread(target=work, name=f"check:{key}", daemon=True).start()
+    return job
+
+
+def run_bounded(checks: dict, timeout: float, scope: str = "", what: str = "") -> dict:
+    """Все проверки `{имя: функция}` — разом, каждая в своём потоке, общий срок `timeout`. Итог — `{имя: (ok, value,
+    note)}`. Не успела — `ok=False`, `note="не успел: <what><имя>"`, `value` — её последнее удачное значение или None
+    (кто не вправе отдать устаревшее, смотрит на `ok`). Упала — `note="ошибка: …"`. Проверку, которая уже висит дольше
+    срока, не ждём вовсе: ответ не складывается из таймаутов."""
+    jobs = {n: _check_start(f"{scope}:{n}" if scope else n, fn) for n, fn in checks.items()}
+    end = time.monotonic() + timeout
+    out = {}
+    for n, job in jobs.items():
+        now = time.monotonic()
+        if not job.done.is_set():
+            job.done.wait(0.0 if job.gave_up or now - job.started > timeout else max(0.0, end - now))
+        if job.done.is_set():
+            if job.error is None:
+                out[n] = (True, job.value, "")
+                continue
+            note = f"ошибка: {what}{n}: {type(job.error).__name__}: {str(job.error)[:150]}"
+            _check_log_once(job.name + "|error", "проверка «%s» упала: %s", job.name, note)
+            out[n] = (False, _CHECK_LAST_GOOD.get(job.name), note)
+            continue
+        job.gave_up = True
+        note = f"не успел: {what}{n}"
+        _check_log_once(job.name + "|late", "проверка «%s» не успела за %.1f с, идёт уже %.1f с", job.name, timeout,
+                        time.monotonic() - job.started)
+        out[n] = (False, _CHECK_LAST_GOOD.get(job.name), note)
     return out
+
+
+_ROOT_RESOLVED: dict = {}     # корень из data_roots → (когда раскрыт, Path)
+
+
+def _root_raws() -> list[str]:
+    return [raw.strip() for raw in CONFIG.get("data_roots", "").split(";") if raw.strip()]
+
+
+def _resolve_root(raw: str) -> Path:
+    path = Path(raw).resolve()
+    _ROOT_RESOLVED[raw] = (time.monotonic(), path)
+    return path
+
+
+def _roots_resolved(timeout: float | None = None) -> dict:
+    """`{корень из data_roots: (Path | None, пояснение)}`. Свежо раскрытый (ROOTS_RESOLVE_TTL) берётся без потока;
+    остальные раскрываются разом с пределом. Не раскрылся — прошлый путь, если был, иначе None и пояснение."""
+    timeout = ROOTS_TIMEOUT if timeout is None else timeout
+    raws = _root_raws()
+    now = time.monotonic()
+    out: dict = {}
+    todo: dict = {}
+    for raw in raws:
+        hit = _ROOT_RESOLVED.get(raw)
+        if hit is not None and now - hit[0] < ROOTS_RESOLVE_TTL:
+            out[raw] = (hit[1], "")
+        else:
+            todo[raw] = (lambda raw=raw: _resolve_root(raw))
+    if todo:
+        for raw, (ok, val, note) in run_bounded(todo, timeout, scope="resolve", what="корень ").items():
+            hit = _ROOT_RESOLVED.get(raw)
+            out[raw] = (val, "") if ok else (hit[1] if hit else val, note)
+    return {raw: out[raw] for raw in raws}
+
+
+def _roots() -> list[Path]:
+    """Корни данных, которые раскрылись. Висящий корень не задерживает остальные и не роняет запрос."""
+    return [p for p, _ in _roots_resolved().values() if p is not None]
+
+
+def roots_report(timeout: float | None = None) -> list[dict]:
+    """Состояние каждого корня из data_roots — как `root_state`, а не раскрылся или не ответил за срок —
+    `exists: None` и `error: "не успел: корень …"`: «не знаем» не равно «корня нет» (9340)."""
+    timeout = ROOTS_TIMEOUT if timeout is None else timeout
+    t0 = time.monotonic()
+    resolved = _roots_resolved(timeout)
+    paths = {raw: p for raw, (p, _) in resolved.items() if p is not None}
+    states = run_bounded({raw: (lambda p=p: root_state(p)) for raw, p in paths.items()},
+                         max(0.5, timeout - (time.monotonic() - t0)), scope="exists", what="корень ")
+    out = []
+    for raw, (p, note) in resolved.items():
+        if p is None:
+            out.append({"path": raw, "exists": None, "error": note or f"не успел: корень {raw}"})
+            continue
+        ok, val, snote = states[raw]
+        out.append(val if ok else {"path": str(p), "exists": None, "error": snote})
+    return out
+
+
+def roots_alive() -> list[Path]:
+    """Корни, о которых точно известно «есть»: по ним можно ходить без риска зависнуть на мёртвом томе."""
+    return [Path(s["path"]) for s in roots_report() if s.get("exists") is True]
 
 
 def root_state(root: Path) -> dict:
@@ -2311,7 +2462,13 @@ def pc3000_read_bins() -> list[Path]:
     поставили или переставили — агента перезапускать не нужно."""
     if str(CONFIG.get("pc3000_read", "on")).strip().lower() in ("0", "off", "false", "no"):
         return []
-    with _PC3000_BINS_LOCK:
+    # Замок держит и опрос реестра/дисков (datapool.pc3000_task_roots): завис он — /tree, /file и /health встали бы
+    # за ним все. Не дождались — отдаём прошлый перечень (9340).
+    if not _PC3000_BINS_LOCK.acquire(timeout=PC3000_BINS_LOCK_WAIT):
+        _check_log_once("pc3000_bins|lock", "перечень папок PC-3000 обновляется дольше %.1f с — отдаю прошлый",
+                        PC3000_BINS_LOCK_WAIT)
+        return list(_PC3000_BINS["bins"])
+    try:
         now = time.monotonic()
         if _PC3000_BINS["at"] is not None and now - _PC3000_BINS["at"] < PC3000_BINS_TTL_SEC:
             return list(_PC3000_BINS["bins"])
@@ -2327,6 +2484,8 @@ def pc3000_read_bins() -> list[Path]:
             log.warning("папки задач PC-3000 не найдены: %s", e)
         _PC3000_BINS.update(at=now, bins=bins)
         return list(bins)
+    finally:
+        _PC3000_BINS_LOCK.release()
 
 
 def pc3000_task_path(target: Path) -> Path | None:
@@ -2699,6 +2858,122 @@ def connections_health(server) -> dict | None:
     return fn() if callable(fn) else None
 
 
+def _jobs_exist() -> bool:
+    jr = jobs_root()
+    return bool(jr) and jr.exists()
+
+
+def _rlab_health() -> dict | None:
+    if RLAB is None:
+        return None
+    return {"ref": RLAB.current_ref() or None, "prev": RLAB.prev_ref() or None,
+            "at": RLAB.pointer_read().get("at"), "listing_tool": bool(RLAB.listing_tool())}
+
+
+def build_health(server, deadline: float | None = None) -> dict:
+    """Ответ GET /health. Каждая проверка — в потоке с пределом (`run_bounded`), все разом: на тормозящем или мёртвом
+    диске ответ приходит в срок, без неё (9340, 9333; обновлятор ждёт 5 с на попытку).
+
+    Не успела или упала — название в `late` («не успел: …») / `failed`, а поле — последнее удачное значение, если
+    ему можно верить без свежей проверки (hands, opened, delivery, commit…). «Занята ли станция» устаревшим не
+    отдаётся: `restart_hold` при срыве — строка «не успел: …», обновлятор такую откладывает, а не считает станцию
+    свободной; `exec_running` и `exec_left` — None."""
+    deadline = HEALTH_DEADLINE if deadline is None else deadline
+    t0 = time.monotonic()
+    checks = {
+        "roots": lambda: roots_report(min(ROOTS_TIMEOUT, max(0.5, deadline - 1.0))),
+        "pc3000_read": lambda: [str(b) for b in pc3000_read_bins()],
+        "jobs": _jobs_exist,
+        "commit": git_commit,
+        "delivery": delivery_health,
+        "exec_running": exec_running,
+        "restart_hold": restart_hold,
+        "exec_left": exec_left,
+        "connections": lambda: connections_health(server),
+        "hands": hands_health,
+        "who": station_who,
+        "opened": opened_health,
+        "memory": process_memory,
+        "rlab": _rlab_health,
+    }
+    res = run_bounded(checks, deadline, scope="health")
+    late: list[str] = []
+    failed: list[str] = []
+
+    def got(name: str, default=None, stale_ok: bool = True):
+        ok, val, note = res[name]
+        if ok:
+            return val
+        (late if note.startswith("не успел") else failed).append(note)
+        return val if stale_ok and val is not None else default
+
+    roots = got("roots", [{"path": raw, "exists": None, "error": res["roots"][2]} for raw in _root_raws()],
+                stale_ok=False)
+    late += [s["error"] for s in roots if str(s.get("error", "")).startswith("не успел")]
+    hold = got("restart_hold", [f"{res['restart_hold'][2]}: что оборвёт перезапуск, неизвестно"], stale_ok=False)
+    out = {"ok": True, "name": CONFIG.get("name", ""), "version": VERSION, "roots": roots,
+           # папки Bin PC-3000, чьи задачи открыты на чтение мимо data_roots (#6028)
+           "pc3000_read": got("pc3000_read", []),
+           "jobs": got("jobs", False), "commit": got("commit", ""),
+           "disks_index": POOL is not None, "folder_sizes": SIZER is not None,
+           "folder_trash": TRASH is not None,
+           "delivery": bool(COPIER and COPIER.root), "exec": exec_enabled(),
+           **got("delivery", {}),
+           # станция проверяет разрешение сервера у /exec: по этому полю сервер понимает,
+           # что кнопка Виктора действует (`lab_exec_gate._agent_requires_approval`)
+           "exec_approval": True,
+           # 1.17 (#6943): итог команды по номеру (`GET /exec/<номер>`), команда без ожидания
+           # ответа (`async`) и её предел; keepalive на соединениях
+           "exec_result": True, "exec_async": True,
+           "exec_max_timeout": {"sync": EXEC_MAX_TIMEOUT, "async": EXEC_ASYNC_MAX_TIMEOUT},
+           "tcp_keepalive": {"idle_ms": TCP_KEEPALIVE_IDLE_MS, "interval_ms": TCP_KEEPALIVE_INTERVAL_MS},
+           # 1.20 (#7262): идущие команды сервера и что оборвёт перезапуск агента — по этому
+           # полю обновлятор откладывает установку (`updater.py: restart_hold`)
+           "exec_running": got("exec_running", None, stale_ok=False), "restart_hold": hold,
+           # 1.21 (#10419, #7863): процессы, оставленные заявками, чья программа уже вышла
+           "exec_left": got("exec_left", None, stale_ok=False),
+           # 1.23 (#11466): соединения сейчас и несостоявшиеся рукопожатия TLS
+           "connections": got("connections"),
+           # есть ли «руки» на станции: помощник PC-3000 в сессии пользователя (задача 4820)
+           "hands": got("hands"),
+           # кем работает агент и что он сам донастроил в agent.ini (задача 4872):
+           # по этому видно, хватает ли ему прав вместо человека на станции
+           "who": got("who"), "ready": CONFIG.get("_ready") or {},
+           # что открыто сейчас и что было перед последней перезагрузкой (задача 4873)
+           "opened": got("opened"),
+           "listings": LISTINGS is not None, "pc3000": pc3000mon is not None,
+           # сколько памяти занимает сам агент: по ней сторож видит утечку (задача 5306)
+           "memory": got("memory"),
+           # какая версия Recovery Lab стоит на станции (задача 4688)
+           "rlab": got("rlab")}
+    # 1.24 (#9340): какие проверки не успели или упали и за сколько собран весь ответ
+    out["late"], out["failed"] = late, failed
+    out["health_ms"] = int((time.monotonic() - t0) * 1000)
+    return out
+
+
+def build_rlab(deadline: float | None = None) -> dict:
+    """Ответ GET /rlab с пределом по каждой проверке (9340). Занятость не успела — `busy` говорит «не знаю» и не
+    пуст: сервер и обновлятор «станция свободна» по молчанию не прочтут."""
+    deadline = RLAB_DEADLINE if deadline is None else deadline
+    checks = {"status": RLAB.status, "load": station_load, "watch_pass": watch_pass, "revision": git_commit,
+              "incoming": lambda: INCOMING.items() if INCOMING else []}
+    res = run_bounded(checks, deadline, scope="rlab")
+    late = [note for ok, _v, note in res.values() if not ok]
+    status = res["status"][1] or {}
+    load = res["load"][1] if res["load"][0] else {
+        "busy": [f"{res['load'][2]}: занята ли станция, неизвестно"], "watching": [], "stale": []}
+    wp = res["watch_pass"][1] if res["watch_pass"][0] else None
+    with AFTER_LOCK:
+        after = dict(AFTER)
+    return dict(status, busy=load["busy"], stale=load["stale"], watching=load["watching"],
+                watch_pass=({k: v for k, v in wp.items() if k != "_t"} if wp else None),
+                after_activate=after or None,
+                station={"revision": res["revision"][1] or "", "version": VERSION,
+                         "incoming": res["incoming"][1] or []},
+                late=late)
+
+
 def make_server(host: str, port: int, certfile: str, keyfile: str) -> AgentServer:
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.load_cert_chain(certfile=certfile, keyfile=keyfile)
@@ -2773,47 +3048,7 @@ class Handler(BaseHTTPRequestHandler):
 
         try:
             if route == "/health":
-                roots = [root_state(r) for r in _roots()]
-                jr = jobs_root()
-                self._json({"ok": True, "name": CONFIG.get("name", ""), "version": VERSION, "roots": roots,
-                            # папки Bin PC-3000, чьи задачи открыты на чтение мимо data_roots (#6028)
-                            "pc3000_read": [str(b) for b in pc3000_read_bins()],
-                            "jobs": bool(jr) and jr.exists(), "commit": git_commit(),
-                            "disks_index": POOL is not None, "folder_sizes": SIZER is not None,
-                            "folder_trash": TRASH is not None,
-                            "delivery": bool(COPIER and COPIER.root), "exec": exec_enabled(),
-                            **delivery_health(),
-                            # станция проверяет разрешение сервера у /exec: по этому полю сервер понимает,
-                            # что кнопка Виктора действует (`lab_exec_gate._agent_requires_approval`)
-                            "exec_approval": True,
-                            # 1.17 (#6943): итог команды по номеру (`GET /exec/<номер>`), команда без ожидания
-                            # ответа (`async`) и её предел; keepalive на соединениях
-                            "exec_result": True, "exec_async": True,
-                            "exec_max_timeout": {"sync": EXEC_MAX_TIMEOUT, "async": EXEC_ASYNC_MAX_TIMEOUT},
-                            "tcp_keepalive": {"idle_ms": TCP_KEEPALIVE_IDLE_MS,
-                                              "interval_ms": TCP_KEEPALIVE_INTERVAL_MS},
-                            # 1.20 (#7262): идущие команды сервера и что оборвёт перезапуск агента — по этому
-                            # полю обновлятор откладывает установку (`updater.py: restart_hold`)
-                            "exec_running": exec_running(), "restart_hold": restart_hold(),
-                            # 1.21 (#10419, #7863): процессы, оставленные заявками, чья программа уже вышла
-                            "exec_left": exec_left(),
-                            # 1.23 (#11466): соединения сейчас и несостоявшиеся рукопожатия TLS
-                            "connections": connections_health(self.server),
-                            # есть ли «руки» на станции: помощник PC-3000 в сессии пользователя (задача 4820)
-                            "hands": hands_health(),
-                            # кем работает агент и что он сам донастроил в agent.ini (задача 4872):
-                            # по этому видно, хватает ли ему прав вместо человека на станции
-                            "who": station_who(), "ready": CONFIG.get("_ready") or {},
-                            # что открыто сейчас и что было перед последней перезагрузкой (задача 4873)
-                            "opened": opened_health(),
-                            "listings": LISTINGS is not None, "pc3000": pc3000mon is not None,
-                            # сколько памяти занимает сам агент: по ней сторож видит утечку (задача 5306)
-                            "memory": process_memory(),
-                            # какая версия Recovery Lab стоит на станции (задача 4688)
-                            "rlab": None if RLAB is None else
-                                    {"ref": RLAB.current_ref() or None, "prev": RLAB.prev_ref() or None,
-                                     "at": RLAB.pointer_read().get("at"),
-                                     "listing_tool": bool(RLAB.listing_tool())}})
+                self._json(build_health(self.server))
 
             elif route == "/pc3000":
                 if pc3000mon is None:
@@ -2894,15 +3129,7 @@ class Handler(BaseHTTPRequestHandler):
                 if RLAB is None:
                     self._json({"error": "rlab disabled (нет rlab.py)"}, 404)
                     return
-                load = station_load()      # busy, watching и stale — из одного снимка (4879, 7070)
-                wp = watch_pass()
-                with AFTER_LOCK:
-                    after = dict(AFTER)
-                self._json(dict(RLAB.status(), busy=load["busy"], stale=load["stale"], watching=load["watching"],
-                                watch_pass=({k: v for k, v in wp.items() if k != "_t"} if wp else None),
-                                after_activate=after or None,
-                                station={"revision": git_commit(), "version": VERSION,
-                                         "incoming": INCOMING.items() if INCOMING else []}))
+                self._json(build_rlab())
 
             elif route == "/station":
                 try:
@@ -3515,7 +3742,7 @@ class Handler(BaseHTTPRequestHandler):
     def _find_order_dir(self, num: str) -> dict:
         """Папка заказа внутри корней: `45685`, `45685-1`, `45685_data`."""
         best = None
-        for root in _roots():
+        for root in roots_alive():            # висящий или мёртвый корень не держит поиск по остальным (9340)
             try:
                 if not root.is_dir():
                     continue
@@ -3629,9 +3856,14 @@ def main():
     if not port:
         sys.exit("В конфиге не задан port")
 
-    missing = [s["path"] for s in map(root_state, _roots()) if not s["exists"]]
+    # С пределом (9340): корень на отвалившемся ридере не должен держать запуск до открытия порта.
+    states = roots_report()
+    missing = [s["path"] for s in states if s.get("exists") is False]
+    unknown = [f"{s['path']} ({s.get('error')})" for s in states if s.get("exists") is None]
     if missing:
         log.warning("корни не найдены (диск не подключён?): %s", ", ".join(missing))
+    if unknown:
+        log.warning("корни не удалось проверить в срок: %s", "; ".join(unknown))
 
     try:
         setup_datapool()
