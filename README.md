@@ -115,6 +115,15 @@ openssl x509 -in station.crt -noout -fingerprint -sha256
 3. **Allowlist IP** — агент отвечает только с адреса нашего сервера. Остальным
    403 ещё до проверки токена.
 
+**Адрес клиента ничего не доказывает:** роутер офиса подставляет свой адрес всем входящим снаружи (в журнале обеих
+станций — только он), сервер и посторонний сканер неразличимы. Поэтому ограничений «на один адрес» здесь нет.
+
+**Молчащий клиент** (1.23, #11466). Рукопожатие TLS идёт в потоке клиента с пределом `HANDSHAKE_TIMEOUT_SEC`, после него
+строку запроса ждём `REQUEST_WAIT_SEC`; дальше предела нет — долгая заявка и отдача файла идут сколько идут. Слушающий
+сокет в TLS не оборачивать: рукопожатие уйдёт в `accept()`, и один молчун запрёт станцию для всех (LAB-VLAD
+30.12.2026, 9 минут). Несостоявшееся рукопожатие — строка `рукопожатие не состоялось: <адрес:порт> — <причина>, ждали
+N с` в `agent.log`, не чаще раза в минуту на причину; счёт — `/health → connections`. Проверка — `test_accept_11466.py`.
+
 Наружу отдаётся только то, что внутри `data_roots`. Каждый путь приводится к
 абсолютному с раскрытием симлинков и проверяется на принадлежность корню, так что
 `..\..\Windows\System32` и абсолютные пути мимо корней не работают.
@@ -140,7 +149,7 @@ openssl x509 -in station.crt -noout -fingerprint -sha256
 
 | Путь | Параметры | Ответ |
 |---|---|---|
-| `/health` | — | `{ok, name, version, commit, roots: [{path, exists}], pc3000_read: [Bin, чьи задачи открыты на чтение], jobs, exec, exec_approval, exec_result, exec_async, exec_max_timeout, tcp_keepalive, delivery_setup: {source, root, user, key_fp}, delivery_threads, delivery_probe, memory: {rss_mb, private_mb, peak_mb, pid, uptime_sec}, hands: {…}, rlab: {…}}` — `commit` из файла `REVISION` (пишет обновлятор); `exec_approval` = станция проверяет разрешение владельца, `hands` = есть ли «руки» (см. ниже); `pc3000_read` — 1.16, `delivery_*` — 1.11, `memory` — 1.10.4, `exec_result…tcp_keepalive` — 1.17; `exec_running` (идущие команды сервера: номер, заявка, sync/async, `running_sec`, `deadline`) и `restart_hold` (что оборвёт перезапуск агента — по нему обновлятор откладывает установку) — 1.20, #7262; `exec_left` (процессы, оставленные работать заявками, чья программа уже вышла) — 1.21, #10419 |
+| `/health` | — | `{ok, name, version, commit, roots: [{path, exists}], pc3000_read: [Bin, чьи задачи открыты на чтение], jobs, exec, exec_approval, exec_result, exec_async, exec_max_timeout, tcp_keepalive, delivery_setup: {source, root, user, key_fp}, delivery_threads, delivery_probe, memory: {rss_mb, private_mb, peak_mb, pid, uptime_sec}, hands: {…}, rlab: {…}}` — `commit` из файла `REVISION` (пишет обновлятор); `exec_approval` = станция проверяет разрешение владельца, `hands` = есть ли «руки» (см. ниже); `pc3000_read` — 1.16, `delivery_*` — 1.11, `memory` — 1.10.4, `exec_result…tcp_keepalive` — 1.17; `exec_running` (идущие команды сервера: номер, заявка, sync/async, `running_sec`, `deadline`) и `restart_hold` (что оборвёт перезапуск агента — по нему обновлятор откладывает установку) — 1.20, #7262; `exec_left` (процессы, оставленные работать заявками, чья программа уже вышла) — 1.21, #10419; `connections` (`now` — соединений сейчас вместе с этим запросом, `handshaking` — из них ещё в рукопожатии, `peak`, `accepted`, `handshake_failed`, `last_failed: {at, addr, reason, waited_sec}`, `backlog`, `handshake_timeout_sec`) и `roots[].error` (корень не спросить: буква без тома) — 1.23, #11466 |
 | `/station` | `lines=50` (до 500) | `{agent_version, now, runner, memory: {…}, volumes: [{letter, type, label, fs, total, free}], logs: [{name, size, mtime, tail}]}` — пульс исполнителя из `jobs_dir/_runner.json` (мёртв, если `at` старше трёх `poll_seconds`), тома, хвосты `*.log` из папки `logfile` |
 | `/order-dir` | `num=45685` | `{found, path}` — свежая папка заказа внутри корней |
 | `/tree` | `path=H:\45685` | `{base, files: [{path, rel, size, mtime}], count, bytes, truncated}` |

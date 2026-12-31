@@ -10,6 +10,9 @@ releases/
 *.log.*
 updater_state.json
 exec_left.json
+datapool_index.json
+datapool_sizes.json
+delivery_copies.json
 exec_results/
 REVISION
 __pycache__/

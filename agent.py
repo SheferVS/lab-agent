@@ -181,6 +181,16 @@ PC-3000/DE) — списком `watching`, переключение не дер�
 снимает. Список переживает перезапуск агента (`exec_left.json`).
 Там же — две гонки журнала итогов: опрос сервера, попавший на запись итога, получал «не читается» или срывал саму
 запись, а вопрос сразу после «принято» — 404; оба ответа сервер читает как неудачу заявки.
+
+1.23 (задача 11466, 31.12.2026) — молчащий клиент больше не запирает приём соединений. 30.12 LAB-VLAD 9 минут не
+отвечала серверу (каждый новый запрос — таймаут соединения), хотя работала и отдавала уже начатый файл; похоже на
+26.12 (9333). В TLS был обёрнут слушающий сокет, поэтому рукопожатие шло внутри accept() — в единственном цикле
+приёма и без предела времени: кто открыл соединение и замолчал, держал всех. Теперь рукопожатие — в потоке клиента
+(`AgentServer`), с пределом, после разбора запроса предел снят; очередь ожидания — LISTEN_BACKLOG. Несостоявшиеся
+рукопожатия — строкой в журнал и блоком `/health → connections`. По адресу до рукопожатия не отсекаем: роутер офиса
+подставляет свой адрес всем, а по ответу 403 сервер узнаёт, что у станции устарел `allow_ips`.
+Там же — корень без тома (LAB-2, `M:\\`: буква есть, тома нет, WinError 87) ронял /health в 500 и уронил бы запуск
+агента: теперь это «корня нет» с причиной (`root_state`).
 """
 
 import argparse
@@ -225,7 +235,7 @@ LOG_TAIL_BYTES = 256 * 1024
 MAX_LOG_LINES = 500
 _APPEND_LOCK = threading.Lock()
 
-VERSION = "1.21"  # 1.21 — итог команды по концу программы, её живые потомки — отдельно (10419, 7863); 1.20.1 — уборка версий не портит занятую (8674); 1.20 — идущая команда сервера держит перезапуск и «занята» (7262); 1.19.1 — вход Claude станции в /health (6896); 1.19 = 1.17.1 + сводка 7666: память 1.10.4 (5306), выгрузка на шару 1.11 (6442), updater healed (4803), задачи PC-3000 в Bin 1.16 (6028), «занята» только нашей работой 1.18 (7070); 4903 — ждёт #3824; 1.17.1 — без окна (7642), 1.17 — 6943
+VERSION = "1.23"  # 1.23 — рукопожатие TLS в потоке клиента, корень без тома не роняет агента (11466); 1.21 — итог команды по концу программы, её живые потомки — отдельно (10419, 7863); 1.20.1 — уборка версий не портит занятую (8674); 1.20 — идущая команда сервера держит перезапуск и «занята» (7262); 1.19.1 — вход Claude станции в /health (6896); 1.19 = 1.17.1 + сводка 7666: память 1.10.4 (5306), выгрузка на шару 1.11 (6442), updater healed (4803), задачи PC-3000 в Bin 1.16 (6028), «занята» только нашей работой 1.18 (7070); 4903 — ждёт #3824; 1.17.1 — без окна (7642), 1.17 — 6943
 
 DELIVERY_SETUP_FILE = "delivery.json"       # шара и учётка выдачи от сервера (1.11, #6442)
 
@@ -2254,6 +2264,15 @@ def _roots() -> list[Path]:
     return out
 
 
+def root_state(root: Path) -> dict:
+    """Есть ли корень: `{path, exists}`, не спросить — ещё `error`. `Path.exists()` глотает не все ошибки Windows:
+    буква без тома (LAB-2, 31.12.2026: WinError 87) бросает исключение, а не отвечает «нет»."""
+    try:
+        return {"path": str(root), "exists": root.exists()}
+    except OSError as e:
+        return {"path": str(root), "exists": False, "error": str(e)[:200]}
+
+
 def safe_path(raw: str) -> Path | None:
     """Путь внутри разрешённых корней либо None.
 
@@ -2590,6 +2609,102 @@ def scan_tree(base: Path, max_entries: int = 200_000) -> dict:
             "bytes": total, "truncated": truncated}
 
 
+# ── приём соединений (1.23, #11466) ──
+HANDSHAKE_TIMEOUT_SEC = 10.0     # всё рукопожатие TLS целиком, а не каждое чтение из сокета
+REQUEST_WAIT_SEC = 30.0          # рукопожатие прошло — за сколько клиент обязан прислать строку запроса
+LISTEN_BACKLOG = 128             # у socketserver — 5: пять повисших в очереди, и новым — таймаут соединения
+HANDSHAKE_LOG_EVERY_SEC = 60.0   # строка журнала на одну причину — не чаще; пропущенные — числом в следующей
+
+
+def handshake_reason(e: Exception) -> str:
+    """Почему рукопожатие не состоялось — словами. Набор причин конечен: по ним считается частота строк журнала."""
+    if isinstance(e, TimeoutError):
+        return "клиент молчит"
+    if isinstance(e, (ssl.SSLEOFError, ssl.SSLZeroReturnError, ConnectionError)):
+        return "клиент оборвал соединение"
+    if isinstance(e, ssl.SSLError):
+        return f"не TLS или чужие настройки: {e.reason or type(e).__name__}"
+    return f"{type(e).__name__} {getattr(e, 'winerror', None) or getattr(e, 'errno', None) or ''}".strip()
+
+
+class AgentServer(ThreadingHTTPServer):
+    """HTTPS-сервер агента: цикл приёма только принимает, рукопожатие TLS — в потоке клиента и с пределом времени.
+
+    Слушающий сокет в TLS НЕ оборачивать: тогда рукопожатие идёт внутри accept(), и один молчащий клиент запирает
+    станцию для всех (LAB-VLAD 30.12.2026, 17:44–17:53)."""
+
+    request_queue_size = LISTEN_BACKLOG
+
+    def __init__(self, address, handler, tls: ssl.SSLContext):
+        self.tls = tls
+        self._conn_lock = threading.Lock()
+        self._conn = {"now": 0, "handshaking": 0, "peak": 0, "accepted": 0, "handshake_failed": 0}
+        self._last_failed: dict | None = None
+        self._failed_logged: dict[str, list] = {}      # причина → [когда писали, сколько пропустили]
+        super().__init__(address, handler)
+
+    def finish_request(self, request, client_address):
+        started, tls = time.monotonic(), None
+        with self._conn_lock:
+            c = self._conn
+            c["accepted"] += 1
+            c["now"] += 1
+            c["handshaking"] += 1
+            c["peak"] = max(c["peak"], c["now"])
+        try:
+            try:
+                request.settimeout(HANDSHAKE_TIMEOUT_SEC)
+                tls = self.tls.wrap_socket(request, server_side=True, do_handshake_on_connect=False)
+                tls.do_handshake()
+            except (OSError, ValueError) as e:         # ssl.SSLError и TimeoutError — тоже OSError
+                self._handshake_failed(e, client_address, time.monotonic() - started)
+                return
+            finally:
+                with self._conn_lock:
+                    self._conn["handshaking"] -= 1
+            tls.settimeout(REQUEST_WAIT_SEC)           # снимет Handler.parse_request
+            self.RequestHandlerClass(tls, client_address, self)
+        finally:
+            if tls is not None:                        # wrap_socket забрал сокет себе: request уже пустой
+                self.shutdown_request(tls)
+            with self._conn_lock:
+                self._conn["now"] -= 1
+
+    def _handshake_failed(self, e: Exception, client_address, waited: float) -> None:
+        reason, now = handshake_reason(e), time.monotonic()
+        addr = "%s:%s" % tuple(client_address[:2])
+        with self._conn_lock:
+            self._conn["handshake_failed"] += 1
+            total = self._conn["handshake_failed"]
+            self._last_failed = {"at": datetime.now(timezone.utc).isoformat(timespec="seconds"), "addr": addr,
+                                 "reason": reason, "waited_sec": round(waited, 1)}
+            seen = self._failed_logged.get(reason)
+            if seen and now - seen[0] < HANDSHAKE_LOG_EVERY_SEC:
+                seen[1] += 1
+                return
+            skipped = seen[1] if seen else 0
+            self._failed_logged[reason] = [now, 0]
+        log.warning("рукопожатие не состоялось: %s — %s, ждали %.1f с%s; всего с запуска: %d", addr, reason, waited,
+                    f"; таких же без строки: {skipped}" if skipped else "", total)
+
+    def connections(self) -> dict:
+        with self._conn_lock:
+            return {**self._conn, "last_failed": self._last_failed, "backlog": self.request_queue_size,
+                    "handshake_timeout_sec": HANDSHAKE_TIMEOUT_SEC}
+
+
+def connections_health(server) -> dict | None:
+    """Блок `connections` в /health. `now` считает и сам этот запрос. Не наш сервер (тесты без TLS) — None."""
+    fn = getattr(server, "connections", None)
+    return fn() if callable(fn) else None
+
+
+def make_server(host: str, port: int, certfile: str, keyfile: str) -> AgentServer:
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain(certfile=certfile, keyfile=keyfile)
+    return AgentServer((host, port), Handler, ctx)
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = f"LabAgent/{VERSION}"
 
@@ -2601,6 +2716,13 @@ class Handler(BaseHTTPRequestHandler):
         # 1.17 (#6943): ответ на долгий запрос уходит в соединение, которое молчало минутами; роутер офиса такое
         # забывает, и ответ пропадает (№88, №129, №140). Пробы раз в минуту держат соединение живым.
         tcp_keepalive(self.connection)
+
+    def parse_request(self):
+        """Запрос разобран — предел ожидания (`AgentServer.finish_request`) снят: тело, долгая заявка и отдача
+        файла идут сколько идут. До этого места предел действует: молчун после рукопожатия поток не держит."""
+        ok = super().parse_request()
+        self.connection.settimeout(None)
+        return ok
 
     # ── проверки ──
 
@@ -2651,7 +2773,7 @@ class Handler(BaseHTTPRequestHandler):
 
         try:
             if route == "/health":
-                roots = [{"path": str(r), "exists": r.exists()} for r in _roots()]
+                roots = [root_state(r) for r in _roots()]
                 jr = jobs_root()
                 self._json({"ok": True, "name": CONFIG.get("name", ""), "version": VERSION, "roots": roots,
                             # папки Bin PC-3000, чьи задачи открыты на чтение мимо data_roots (#6028)
@@ -2675,6 +2797,8 @@ class Handler(BaseHTTPRequestHandler):
                             "exec_running": exec_running(), "restart_hold": restart_hold(),
                             # 1.21 (#10419, #7863): процессы, оставленные заявками, чья программа уже вышла
                             "exec_left": exec_left(),
+                            # 1.23 (#11466): соединения сейчас и несостоявшиеся рукопожатия TLS
+                            "connections": connections_health(self.server),
                             # есть ли «руки» на станции: помощник PC-3000 в сессии пользователя (задача 4820)
                             "hands": hands_health(),
                             # кем работает агент и что он сам донастроил в agent.ini (задача 4872):
@@ -3392,9 +3516,9 @@ class Handler(BaseHTTPRequestHandler):
         """Папка заказа внутри корней: `45685`, `45685-1`, `45685_data`."""
         best = None
         for root in _roots():
-            if not root.is_dir():
-                continue
             try:
+                if not root.is_dir():
+                    continue
                 for child in root.iterdir():
                     if not child.is_dir() or not child.name.startswith(num):
                         continue
@@ -3505,7 +3629,7 @@ def main():
     if not port:
         sys.exit("В конфиге не задан port")
 
-    missing = [str(r) for r in _roots() if not r.exists()]
+    missing = [s["path"] for s in map(root_state, _roots()) if not s["exists"]]
     if missing:
         log.warning("корни не найдены (диск не подключён?): %s", ", ".join(missing))
 
@@ -3527,10 +3651,7 @@ def main():
     except Exception:
         log.exception("процессы прошлых заявок не подняты")
 
-    server = ThreadingHTTPServer(("0.0.0.0", port), Handler)
-    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    ctx.load_cert_chain(certfile=CONFIG["certfile"], keyfile=CONFIG["keyfile"])
-    server.socket = ctx.wrap_socket(server.socket, server_side=True)
+    server = make_server("0.0.0.0", port, CONFIG["certfile"], CONFIG["keyfile"])
 
     allow = CONFIG.get("allow_ips", "")
     log.info("агент «%s» слушает :%d | корни: %s | allow_ips: %s | задания: %s | руки: %s",
