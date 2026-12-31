@@ -213,6 +213,42 @@ class OpenedTest(unittest.TestCase):
         self.assertEqual(body["now"]["программы"][0]["файл"], "Договор.docx")
         self.assertEqual(body["now"]["claude"][0]["session-id"], SESSION["session-id"])
 
+    TERMINALS = [{"com": "COM3", "адаптер": "Prolific PL2303GC", "вид": "usb", "состояние": "занят", "почему": "",
+                  "экземпляр": "USB-VID_067B-PID_23A3", "секунд": 0.41, "файловых": 9963,
+                  "держит": [{"pid": 13388, "комплекс": "express", "порт": "SATA0",
+                              "программа": "PCKernelExpress.exe", "команда": "PCKernelExpress.exe -A:0 --СЕКРЕТ"}],
+                  "шлейф": "шлейф не проверен"},
+                 {"com": "COM7", "адаптер": "Silicon Labs CP210x", "вид": "usb", "состояние": "свободен", "почему": "",
+                  "держит": [], "шлейф": "шлейф не проверен"}]
+
+    def test_terminals_go_out_as_an_explicit_list_without_counters_and_command_lines(self):
+        """#10265: терминалы в пульсе — явный список; время, счётчики обхода и командные строки сервер не получает
+        (он считает отпечаток по всему снимку и завёл бы строку истории на каждый опрос)."""
+        snap = snapshot(datetime.now(timezone.utc), 120)
+        snap["терминалы"] = self.TERMINALS
+        self.write_now(snap)
+        body = self.call("/opened")[1]
+        rows = body["now"]["терминалы"]
+        self.assertEqual([r["com"] for r in rows], ["COM3", "COM7"])
+        self.assertEqual(rows[0]["держит"], [{"pid": 13388, "комплекс": "express", "порт": "SATA0",
+                                             "программа": "PCKernelExpress.exe"}])
+        self.assertEqual(rows[0]["состояние"], "занят")
+        self.assertEqual(rows[0]["шлейф"], "шлейф не проверен")
+        text = json.dumps(rows, ensure_ascii=False)          # только терминалы: «работает-секунд» — старое поле
+        for bad in ("секунд", "файловых", "СЕКРЕТ", "экземпляр"):
+            self.assertNotIn(bad, text)
+
+    def test_snapshot_without_terminals_has_an_empty_list_not_a_crash(self):
+        """Снимок старого помощника (до 10265) ключа не знает — пульс не падает."""
+        self.fresh_now()
+        self.assertEqual(self.call("/opened")[1]["now"]["терминалы"], [])
+
+    def test_full_snapshot_keeps_terminals_as_written(self):
+        snap = snapshot(datetime.now(timezone.utc), 120)
+        snap["терминалы"] = self.TERMINALS
+        self.write_now(snap)
+        self.assertEqual(self.call("/opened?full=1")[1]["now"]["терминалы"], self.TERMINALS)
+
     def test_full_returns_the_whole_snapshot(self):
         self.fresh_now(programs=[WORD])
         body = self.call("/opened?full=1")[1]
