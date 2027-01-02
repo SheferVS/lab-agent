@@ -98,7 +98,7 @@ class HandsTest(unittest.TestCase):
             return []
         return [x[0] for x in json.loads(path.read_text(encoding="utf-8"))["used"]]
 
-    def write_state(self, *, age_sec=5, session=1, elevated=True, in_queue=0, claude_auth=None):
+    def write_state(self, *, age_sec=5, session=1, elevated=True, in_queue=0, claude_auth=None, screen=None):
         self.hands.mkdir(parents=True, exist_ok=True)
         when = datetime.now(timezone.utc) - timedelta(seconds=age_sec)
         data = {
@@ -108,6 +108,8 @@ class HandsTest(unittest.TestCase):
         }
         if claude_auth is not None:
             data["вход-claude"] = claude_auth
+        if screen is not None:
+            data["экран"] = screen
         (self.hands / "state.json").write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
 
     # ── 1: без секрета канала ручек нет ──
@@ -285,6 +287,16 @@ class HandsTest(unittest.TestCase):
         self.assertEqual(self.call("/health")[1]["hands"]["claude_auth"], block)
         self.write_state(claude_auth="мусор")
         self.assertIsNone(self.call("/health")[1]["hands"]["claude_auth"])
+
+    def test_health_screen(self):
+        """#10305: стоит ли экран станции — из отметки помощника; старый помощник — None, «не знаем»."""
+        self.write_state()
+        self.assertIsNone(self.call("/health")[1]["hands"]["screen"])
+        block = {"обновляется": False, "без-перемен-сек": 400, "с": "28.12 17:54"}
+        self.write_state(screen=block)
+        self.assertEqual(self.call("/health")[1]["hands"]["screen"], block)
+        self.write_state(screen="мусор")
+        self.assertIsNone(self.call("/health")[1]["hands"]["screen"])
 
     def test_health_queue_counts_requests(self):
         self.write_state()
